@@ -8,16 +8,36 @@
 
 import Foundation
 import LoopKit
+import UIKit
 
-/// Maximum time between pod responses before triggering a get status when pod keep alives are enabled.
-/// This value must be less than 3 minutes plus margin to prevent DASH pods from disconnecting from an iPhone.
-private var podKeepAliveRefreshInterval: TimeInterval = .minutes(2) + .seconds(40)
+/// Maximum time between pod responses before triggering a get status when pod keep alives are enabled
+/// will be podKeepAliveRefreshMargin less than the podType.disconnectInterval (3 or 5 minutes)
+/// with a possible adjustment for the case of InPlay pods being used with problematic iPhones.
+private let podKeepAliveRefreshMargin = TimeInterval(seconds: 10)
 
 private var podKeepAliveTimer: Timer?
+private var podKeepAliveAppInBackground = false
 
 /// OmniPumpManager extension that manages the podKeepAliveTimer to implement timer based pod keep alives
 /// by initiating a getPodStatus command if no response has been seen within the podKeepAliveRefreshInterval.
 extension OmniPumpManager {
+
+    private var podKeepAliveRefreshInterval: TimeInterval {
+
+        guard state.podType.disconnectInterval > 0 else {
+            return .minutes(2) + .seconds(40) /// safe default value
+        }
+
+        let inPlayWedgingMargin: TimeInterval
+        if usingInPlayPod == true && UIDevice.hasPossibleInPlayBLEIssues {
+            /// Add an additional 10 seconds of margin for InPlay wedging configurations
+            inPlayWedgingMargin = .seconds(10)
+        } else {
+            inPlayWedgingMargin = 0
+        }
+
+        return state.podType.disconnectInterval - podKeepAliveRefreshMargin - inPlayWedgingMargin
+    }
 
     private func timeStr(_ date: Date) -> String {
         return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))
@@ -29,13 +49,14 @@ extension OmniPumpManager {
         /// Create a timer to trigger a getPodStatus call after the specified time from now.
         podKeepAliveTimer?.invalidate()
         podKeepAliveTimer = Timer(timeInterval: when, repeats: false) { _ in
-            if self.hasPairedNonFaultedPod && !self.suppressesBackgroundPodWork {
+            podKeepAliveAppInBackground = UIApplication.shared.applicationState == .background
+            if self.hasPairedNonFaultedPod, self.podKeepAliveTimerAllowed, !self.suppressesBackgroundPodWork {
                 print("@@@ timer expired, reading pod status to stay connected at \(self.timeStr(Date()))")
                 self.getPodStatus(canOptimize: false) { _ in }
             }
         }
 
-        if state.podKeepAlive.usesTimerBasedKeepAlives {
+        if podKeepAliveTimerAllowed {
             let now = Date()
             let podKeepAliveTimerTarget = now + when
             print("@@@ podKeepAliveTimer set for \(timeStr(now)) + \(when.timeIntervalStr) = \(timeStr(podKeepAliveTimerTarget))")
@@ -43,12 +64,39 @@ extension OmniPumpManager {
         }
     }
 
+    /// Handles common cleanup work to disable using the pod keep alive timer
+    private func disablePodKeepAliveTimer(_ from: String) {
+        gotPodResponseSetup(nil) // pod response callbacks no longer needed
+        if podKeepAliveTimer?.isValid == true {
+            print("@@@ \(from) disabling pod keep alive timer at \(timeStr(Date()))")
+            podKeepAliveTimer?.invalidate()
+        }
+    }
+
+    /// Timer keep alives run in the background only for modes that keep the pod connected there.
+    private var podKeepAliveTimerAllowed: Bool {
+        guard state.podKeepAlive.usesTimerBasedKeepAlives else { return false }
+        return !(podKeepAliveAppInBackground && !state.podKeepAlive.keepsPodConnectedInBackground)
+    }
+
+    func podKeepAliveAppDidEnterBackground() {
+        podKeepAliveAppInBackground = true
+        if !podKeepAliveTimerAllowed {
+            disablePodKeepAliveTimer(#function)
+        }
+    }
+
+    func podKeepAliveAppWillEnterForeground() {
+        podKeepAliveAppInBackground = false
+        if state.podKeepAlive.usesTimerBasedKeepAlives {
+            setPodKeepAliveTimerState()
+        }
+    }
+
     /// Called when a pod response is received when timer based pod keep alives are enabled.
     func gotPodResponse() {
-        if !state.podKeepAlive.usesTimerBasedKeepAlives {
-            print("@@@ gotPodResponse disabling pod keep alive timer at \(timeStr(Date()))")
-            gotPodResponseSetup(nil) // callbacks on pod responses no longer needed
-            podKeepAliveTimer?.invalidate()
+        if !podKeepAliveTimerAllowed {
+            disablePodKeepAliveTimer(#function)
             return
         }
 
@@ -82,9 +130,7 @@ extension OmniPumpManager {
                 setup_podKeepAliveTimer(when: when)
             }
         } else {
-            print("@@@ disabling pod keep alive timer at \(timeStr(now))")
-            gotPodResponseSetup(nil) // callbacks on pod responses no longer needed
-            podKeepAliveTimer?.invalidate()
+            disablePodKeepAliveTimer(#function)
         }
     }
 

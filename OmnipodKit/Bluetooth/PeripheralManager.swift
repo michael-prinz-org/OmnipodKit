@@ -40,6 +40,9 @@ class PeripheralManager: NSObject {
 
     var idleStart: Date? = nil
 
+    /// When an on-demand connect last timed out. Sessions queued before then don't wait on another.
+    var lastConnectFailure: Date? = nil
+
     var needsReconnection: Bool {
         guard let start = idleStart else { return false }
 
@@ -78,6 +81,17 @@ class PeripheralManager: NSObject {
     // Confined to `queue`
     private var needsConfiguration = true
 
+    // Context for device-log lines. Written on `queue` and on BluetoothManager's queue, so lock-guarded.
+    private let traceLock = NSLock()
+    private var connectedAt: Date?
+    private var connectedAtLabel = "after connect"
+    private var phase = "idle"
+    private var setupOutcome = "not run"
+
+    // Steps of the current setup, for its device-log line. Confined to `queue`.
+    private var setupSteps: [String] = []
+    private var failedSetupStep: String?
+
     let podType: PodType
 
     weak var delegate: PeripheralManagerDelegate?
@@ -94,6 +108,11 @@ class PeripheralManager: NSObject {
         super.init()
 
         peripheral.delegate = self
+        if peripheral.state == .connected {
+            // A link iOS restored at launch: no didConnect will come for it
+            connectedAt = Date()
+            connectedAtLabel = "after restore"
+        }
 
         assertConfiguration()
     }
@@ -127,59 +146,101 @@ protocol PeripheralManagerDelegate: AnyObject {
 // MARK: - Operation sequence management
 extension PeripheralManager {
 
-    func configureAndRun(_ block: @escaping (_ manager: PeripheralManager) -> Void) -> (() -> Void) {
+    func configureAndRun(_ block: @escaping (_ manager: PeripheralManager) -> Void, enqueuedAt: Date? = nil) -> (() -> Void) {
         return {
-            if BluetoothManager.connectOnDemandEnabled {
-                // "Normally disconnected" model: the pod isn't held connected, so connect on demand
-                // for this session (no forceful reconnect — that heuristic is what caused the ~28s
-                // disconnect-then-wait stalls). If already connected (burst of sessions), no-op.
-                if self.peripheral.state != .connected {
+            var attempt = 1
+            while true {
+                var linkWasUp = self.peripheral.state == .connected
+                if !linkWasUp {
+                    self.setTrace(phase: "connect")
+                }
+                if BluetoothManager.connectOnDemandEnabled {
+                    // "Normally disconnected" model: the pod isn't held connected, so connect on demand
+                    // for this session (no forceful reconnect — that heuristic is what caused the ~28s
+                    // disconnect-then-wait stalls). If already connected (burst of sessions), no-op.
+                    if self.peripheral.state != .connected {
+                        if let enqueuedAt, let failedAt = self.lastConnectFailure, failedAt > enqueuedAt {
+                            // A connect already timed out while this session was waiting its turn
+                            self.log.default("[connectOnDemand] queued behind a failed connect — not waiting on another")
+                            self.bluetoothManager?.connectionDelegate?.omnipodLogDeviceEvent("[connectOnDemand] queued behind a failed connect — failing fast")
+                        } else {
+                            do {
+                                // With the eager watchdog in play, wait above its 40s budget so its
+                                // cancel/retry cycles own the recovery underneath this single wait.
+                                let eager = self.bluetoothManager?.shouldUseEagerConnect(for: self.peripheral) ?? false
+                                let timeout = eager ? 45 : BluetoothManager.connectOnDemandTimeoutSeconds
+                                try self.connectOnDemand(timeout: timeout)
+                                self.lastConnectFailure = nil
+                                linkWasUp = true
+                            } catch let error {
+                                self.lastConnectFailure = Date()
+                                self.log.error("[connectOnDemand] on-demand connect failed: %{public}@", String(describing: error))
+                            }
+                        }
+                    }
+                } else if self.needsReconnection {
+                    self.log.default("Triggering forceful reconnect")
                     do {
-                        // 45s: sized above BluetoothManager.eagerConnectBudgetSeconds (40s) so the
-                        // eager watchdog's cancel/retry cycles own the recovery underneath this
-                        // single wait, rather than this timeout firing first.
-                        try self.connectOnDemand(timeout: 45)
+                        try self.reconnect(timeout: 5)
                     } catch let error {
-                        self.log.error("[connectOnDemand] on-demand connect failed: %{public}@", String(describing: error))
+                        self.log.error("Error while forcing reconnection: %{public}@", String(describing: error))
                     }
                 }
-            } else if self.needsReconnection {
-                self.log.default("Triggering forceful reconnect")
-                do {
-                    try self.reconnect(timeout: 5)
-                } catch let error {
-                    self.log.error("Error while forcing reconnection: %{public}@", String(describing: error))
+
+                if !self.needsConfiguration && self.peripheral.services == nil {
+                    self.log.error("Configured peripheral has no services. Reconfiguring %{public}@", self.peripheral)
                 }
-            }
 
-            if !self.needsConfiguration && self.peripheral.services == nil {
-                self.log.error("Configured peripheral has no services. Reconfiguring %{public}@", self.peripheral)
-            }
+                if self.peripheral.state != .connected {
+                    // Setup can't run without a link, and failing it here would blame setup for the connect
+                    self.logDeviceEvent("[connect] not connected, setup not run")
+                } else if self.needsConfiguration || self.peripheral.services == nil {
+                    self.setTrace(phase: "setup")
+                    self.setupSteps = []
+                    self.failedSetupStep = nil
+                    let configurationStart = Date()
+                    do {
+                        self.log.bleDebug("Applying configuration")
+                        try self.applyConfiguration()
+                        self.needsConfiguration = false
 
-            if self.needsConfiguration || self.peripheral.services == nil {
-                do {
-                    self.log.bleDebug("Applying configuration")
-                    try self.applyConfiguration()
-                    self.needsConfiguration = false
+                        if let delegate = self.delegate {
+                            try delegate.completeConfiguration(for: self)
+                            self.log.bleDebug("Delegate configuration notified")
+                        } else {
+                            self.noteSetupStep("no delegate, login skipped")
+                        }
 
-                    if let delegate = self.delegate {
-                        try delegate.completeConfiguration(for: self)
-                        self.log.bleDebug("Delegate configuration notified")
+                        self.log.bleDebug("Peripheral configuration completed")
+                        self.setTrace(setup: "ok")
+                        self.logDeviceEvent("[connect] configured in \(Self.seconds(since: configurationStart)): \(self.setupSteps.joined(separator: ", "))")
+                    } catch let error {
+                        self.log.error("Error applying peripheral configuration: %{public}@", String(describing: error))
+                        self.setTrace(setup: "failed at \(self.failedSetupStep ?? "unknown step")")
+                        self.logDeviceEvent("[connect] configuration failed after \(Self.seconds(since: configurationStart)): \(error); \(self.setupSteps.joined(separator: ", "))")
+                        // Will retry
                     }
-
-                    self.log.bleDebug("Peripheral configuration completed")
-                } catch let error {
-                    self.log.error("Error applying peripheral configuration: %{public}@", String(describing: error))
-                    // Will retry
+                } else if self.traceSetupOutcome == "not run" {
+                    self.setTrace(setup: "skipped")
+                    self.logDeviceEvent("[connect] configuration skipped: services already discovered")
                 }
+                // A pod that drops the link right after connecting usually accepts the next attempt
+                if BluetoothManager.connectOnDemandEnabled, linkWasUp, self.peripheral.state != .connected, attempt == 1 {
+                    attempt += 1
+                    self.logDeviceEvent("[connectOnDemand] link dropped after connecting (setup \(self.traceSetupOutcome)) — retrying")
+                    Thread.sleep(forTimeInterval: 2)
+                    continue
+                }
+                break
             }
 
+            self.setTrace(phase: "idle")
             block(self)
         }
     }
 
-    func perform(_ block: @escaping (_ manager: PeripheralManager) -> Void) {
-        queue.async(execute: configureAndRun(block))
+    func perform(_ block: @escaping (_ manager: PeripheralManager) -> Void, enqueuedAt: Date? = nil) {
+        queue.async(execute: configureAndRun(block, enqueuedAt: enqueuedAt))
     }
 
     func assertConfiguration() {
@@ -191,7 +252,9 @@ extension PeripheralManager {
     }
 
     private func applyConfiguration(discoveryTimeout: TimeInterval = 2) throws {
-        try discoverServices(configuration.serviceCharacteristics.keys.map { $0 }, timeout: discoveryTimeout)
+        try setupStep("services") {
+            try discoverServices(configuration.serviceCharacteristics.keys.map { $0 }, timeout: discoveryTimeout)
+        }
 
         for service in peripheral.services ?? [] {
             log.default("Discovered service: %{public}@", service)
@@ -199,7 +262,9 @@ extension PeripheralManager {
                 // Not all services may have characteristics
                 continue
             }
-            try discoverCharacteristics(characteristics, for: service, timeout: discoveryTimeout)
+            try setupStep("characteristics") {
+                try discoverCharacteristics(characteristics, for: service, timeout: discoveryTimeout)
+            }
         }
 
         for (serviceUUID, characteristicUUIDs) in configuration.notifyingCharacteristics {
@@ -219,9 +284,93 @@ extension PeripheralManager {
                     continue
                 }
 
-                try setNotifyValue(true, for: characteristic, timeout: discoveryTimeout)
+                try setupStep("notify") {
+                    try setNotifyValue(true, for: characteristic, timeout: discoveryTimeout)
+                }
             }
         }
+    }
+}
+
+
+// MARK: - Device-log context
+extension PeripheralManager {
+    func logDeviceEvent(_ message: String) {
+        log.default("%{public}@", message)
+        bluetoothManager?.connectionDelegate?.omnipodLogDeviceEvent(message)
+    }
+
+    /// Time since connect, what the link is doing, and how setup went on this connection.
+    var linkContext: String {
+        traceLock.lock()
+        defer { traceLock.unlock() }
+        let since = connectedAt.map { "\(Self.seconds(since: $0)) \(connectedAtLabel)" } ?? "not connected"
+        return "\(since), during \(phase), setup \(setupOutcome)"
+    }
+
+    var traceSetupOutcome: String {
+        traceLock.lock()
+        defer { traceLock.unlock() }
+        return setupOutcome
+    }
+
+    func setTrace(phase: String? = nil, setup: String? = nil) {
+        traceLock.lock()
+        defer { traceLock.unlock() }
+        if let phase {
+            self.phase = phase
+        }
+        if let setup {
+            setupOutcome = setup
+        }
+    }
+
+    private func setTraceConnected(_ connected: Bool) {
+        traceLock.lock()
+        defer { traceLock.unlock() }
+        connectedAt = connected ? Date() : nil
+        connectedAtLabel = "after connect"
+        if connected {
+            setupOutcome = "not run"
+        }
+    }
+
+    /// Runs one setup step and records its duration, or the failure, for the setup's device-log line.
+    func setupStep<T>(_ name: String, _ body: () throws -> T) throws -> T {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let start = Date()
+        do {
+            let result = try body()
+            setupSteps.append("\(name) \(Self.seconds(since: start))")
+            return result
+        } catch {
+            setupSteps.append("\(name) failed after \(Self.seconds(since: start))")
+            failedSetupStep = name
+            throw error
+        }
+    }
+
+    func noteSetupStep(_ step: String) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        setupSteps.append(step)
+    }
+
+    static func seconds(since date: Date) -> String {
+        String(format: "%.3fs", Date().timeIntervalSince(date))
+    }
+
+    var stateDescription: String {
+        let peripheralState: String
+        switch peripheral.state {
+        case .disconnected: peripheralState = "disconnected"
+        case .connecting: peripheralState = "connecting"
+        case .connected: peripheralState = "connected"
+        case .disconnecting: peripheralState = "disconnecting"
+        @unknown default: peripheralState = "state \(peripheral.state.rawValue)"
+        }
+        let centralState = central.map { $0.state == .poweredOn ? "poweredOn" : "state \($0.state.rawValue)" } ?? "none"
+        let characteristics = peripheral.getCommandCharacteristic(profile: profile) != nil && peripheral.getDataCharacteristic(profile: profile) != nil
+        return "peripheral \(peripheralState), central \(centralState), characteristics \(characteristics ? "present" : "missing")"
     }
 }
 
@@ -350,14 +499,14 @@ extension PeripheralManager {
                 addCondition(.connect)
                 // Scan-free connect: the peripheral is a known/recovered CBPeripheral (via
                 // retrievePeripherals), so a plain connect() registers a pending connect and iOS
-                // reacquires the pod on its own — no scan needed. Route through BluetoothManager so
-                // the central call runs on managerQueue (see connectOnDemand helper).
+                // reacquires the pod on its own — no scan needed. BluetoothManager owns the
+                // connect-on-demand state, so the connect goes through it.
                 bluetoothManager?.connectOnDemand(peripheral)
             }
         } catch {
             // Unstick a connect that never completed, so didDisconnect/didFailToConnect fires
-            // instead of leaving it wedged in .connecting. Queue-correct cancel via BluetoothManager.
-            bluetoothManager?.disconnectOnDemand(peripheral)
+            // instead of leaving it in .connecting.
+            bluetoothManager?.disconnectOnDemand(peripheral, reason: "connect timed out")
             throw error
         }
         log.default("[connectOnDemand] connected in %{public}@s", String(format: "%.3f", Date().timeIntervalSince(start)))
@@ -567,6 +716,7 @@ extension PeripheralManager {
     func centralManager(_ central: CBCentralManager, didDisconnect peripheral: CBPeripheral, error: Error?) {
         log.error("[DISCONNECT] PeripheralManager didDisconnect: error=%{public}@ peripheral=%{public}@",
                   String(describing: error), peripheral)
+        setTraceConnected(false)
         self.queue.async {
             self.idleStart = nil
         }
@@ -576,6 +726,7 @@ extension PeripheralManager {
         self.log.debug("PeripheralManager - didConnect: %@", peripheral)
         switch peripheral.state {
         case .connected:
+            setTraceConnected(true)
             clearCommsQueues()
 
             /// maximumWriteValueLength (MTU minus 3-byte overhead) is the max bytes to write in a single operation.
@@ -643,16 +794,26 @@ extension PeripheralManager {
     func runSession(withName name: String , _ block: @escaping () -> Void) {
         self.log.default("Scheduling session %{public}@", name)
 
+        let enqueuedAt = Date()
+        // Count the session from when it is queued, so that going to the background doesn't cancel
+        // the connect it is waiting on.
+        let bluetoothManager = self.bluetoothManager
+        bluetoothManager?.beginCommandSession()
         sessionQueue.addOperation({ [weak self] in
-            self?.perform { (manager) in
-                manager.bluetoothManager?.beginCommandSession()
-                defer { manager.bluetoothManager?.endCommandSession() }
+            guard let self = self else {
+                bluetoothManager?.endCommandSession()
+                return
+            }
+            self.perform(enqueuedAt: enqueuedAt) { (manager) in
+                defer { bluetoothManager?.endCommandSession() }
                 manager.log.default("======================== %{public}@ ===========================", name)
+                manager.setTrace(phase: "session \(name)")
                 block()
+                manager.setTrace(phase: "idle")
                 manager.log.default("------------------------ %{public}@ ---------------------------", name)
-                self?.idleStart = Date()
-                self?.log.default("Start of idle at %{public}@", String(describing: self?.idleStart))
-                self?.scheduleIdleDisconnectIfNeeded()
+                manager.idleStart = Date()
+                manager.log.default("Start of idle at %{public}@", String(describing: manager.idleStart))
+                manager.scheduleIdleDisconnectIfNeeded()
             }
         })
     }
@@ -666,17 +827,7 @@ extension PeripheralManager {
     /// hold the connection separately via `shouldHoldConnection`, so this delay only bites while backgrounded.)
     private func scheduleIdleDisconnectIfNeeded() {
         guard BluetoothManager.connectOnDemandEnabled else { return }
-        // Eager-gated pods (InPlay + affected iPhone): reconnecting costs a wedge storm (median ~10s,
-        // worst ~30s+), so a working connection is precious. Use a much longer idle window so one loop
-        // cycle's status→compute→dose burst (sessions ~10-25s apart) shares a single connection instead
-        // of paying 2-3 storms per cycle. The cycle still ends disconnected — the heartbeat probe
-        // re-arms ~a minute after the last command, well before the next CGM reading.
-        let idleDelay: TimeInterval
-        if bluetoothManager?.shouldUseEagerConnect(for: peripheral) == true {
-            idleDelay = BluetoothManager.eagerIdleDisconnectSeconds
-        } else {
-            idleDelay = BluetoothManager.idleDisconnectSeconds
-        }
+        let idleDelay = BluetoothManager.idleDisconnectSeconds
         let idleAt = idleStart
         queue.asyncAfter(deadline: .now() + idleDelay) { [weak self] in
             guard let self = self, BluetoothManager.connectOnDemandEnabled else { return }
@@ -692,9 +843,7 @@ extension PeripheralManager {
             guard self.idleStart == idleAt, self.sessionQueue.operationCount == 0,
                   self.peripheral.state == .connected else { return }
             self.log.default("[connectOnDemand] idle ~%{public}ds, no queued session -> disconnecting", Int(idleDelay))
-            // Queue-correct cancel: route through BluetoothManager so it runs on managerQueue. Cancelling
-            // from this (PeripheralManager) queue raced CoreBluetooth's teardown and wedged the next connect.
-            self.bluetoothManager?.disconnectOnDemand(self.peripheral)
+            self.bluetoothManager?.disconnectOnDemand(self.peripheral, reason: "idle")
         }
     }
 }
