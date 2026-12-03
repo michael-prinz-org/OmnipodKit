@@ -21,25 +21,31 @@ struct AttachPodView: View {
     }
     
     @Environment(\.verticalSizeClass) var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     
     var didConfirmAttachment: () -> Void
     var didRequestDeactivation: () -> Void
     var podTabColor: String  // "blue" for DASH or "clear" for Eros and Omnipod 5
+    var podBottomImageName: String
     
     @State private var activeModal: Modal?
+    @State private var animationStart = Date()
     
     var body: some View {
         GuidePage(content: {
             VStack {
-                LeadingImage("Pod")
+                if verticalSizeClass == .compact {
+                    LeadingImage("Pod")
+                } else {
+                    PodAttachAnimationView(podBottomImageName: podBottomImageName, clock: animationClock)
+                }
 
                 HStack {
-                    InstructionList(instructions: [
-                        LocalizedString("Prepare site.", comment: "Label text for step one of attach pod instructions"),
-                        String(format: LocalizedString("Remove %1$@ needle cap and check cannula. Then remove paper backing.", comment: "Label text for step two of attach pod instructions (1: pod tab color"),
-                               podTabColor),
-                        LocalizedString("Check pod, apply to site, then confirm pod attachment.", comment: "Label text for step three of attach pod instructions")
-                    ])
+                    if animationClock.isRunning {
+                        PodAttachInstructionList(instructions: instructions, clock: animationClock)
+                    } else {
+                        InstructionList(instructions: instructions)
+                    }
                 }
                 .padding(.bottom, 8)
             }
@@ -52,6 +58,7 @@ struct AttachPodView: View {
                     .accessibility(identifier: "button_next_action")
                     .actionButtonStyle(.primary)
             }
+            .background(PodAttachButtonPulse(clock: animationClock))
             .padding()
             .background(Color(UIColor.systemBackground))
             .zIndex(1)
@@ -61,6 +68,23 @@ struct AttachPodView: View {
         .navigationBarTitleDisplayMode(.automatic)
         .navigationBarItems(trailing: cancelButton)
         .navigationBarBackButtonHidden(true)
+    }
+
+    private var instructions: [String] {
+        [
+            LocalizedString("Prepare site.", comment: "Label text for step one of attach pod instructions"),
+            String(format: LocalizedString("Remove %1$@ needle cap and check cannula. Then remove paper backing.", comment: "Label text for step two of attach pod instructions (1: pod tab color"),
+                   podTabColor),
+            LocalizedString("Check pod, apply to site, then confirm pod attachment.", comment: "Label text for step three of attach pod instructions")
+        ]
+    }
+
+    // Reduce Motion shows the pod applied to the site as a still frame, with the plain instruction list.
+    private var animationClock: PodFillAnimationClock {
+        guard verticalSizeClass != .compact else {
+            return .paused(at: 0)
+        }
+        return reduceMotion ? .paused(at: PodAttachAnimationFrame.reducedMotionTime) : .running(since: animationStart)
     }
     
     var cancelButton: some View {
@@ -103,7 +127,7 @@ struct AttachPodView_Previews: PreviewProvider {
         NavigationView {
             ZStack {
                 Color(UIColor.secondarySystemBackground).edgesIgnoringSafeArea(.all)
-                AttachPodView(didConfirmAttachment: {}, didRequestDeactivation: {}, podTabColor: "clear")
+                AttachPodView(didConfirmAttachment: {}, didRequestDeactivation: {}, podTabColor: "clear", podBottomImageName: "PodBottomClearTab")
             }
         }
     }

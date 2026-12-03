@@ -305,7 +305,8 @@ class OmniUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
                 didRequestDeactivation: { [weak self] in
                     self?.navigateTo(.deactivate)
                 },
-                podTabColor: pumpManager.podType.tabColor
+                podTabColor: pumpManager.podType.tabColor,
+                podBottomImageName: pumpManager.podType.podBottomTabImage
             )
 
             let vc = hostingController(rootView: view.onAppear(perform: {UIApplication.shared.isIdleTimerDisabled = true}), onDisappear: {UIApplication.shared.isIdleTimerDisabled = false})

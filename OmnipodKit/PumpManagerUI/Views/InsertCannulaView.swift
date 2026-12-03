@@ -10,6 +10,7 @@
 import SwiftUI
 import LoopKitUI
 import SlideButton
+import QuartzCore
 
 
 struct InsertCannulaView: View {
@@ -17,21 +18,32 @@ struct InsertCannulaView: View {
     @ObservedObject var viewModel: InsertCannulaViewModel
     
     @Environment(\.verticalSizeClass) var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     
     @State private var cancelModalIsPresented: Bool = false
+    @State private var phaseClock: PodInsertCannulaAnimationClock
+
+    init(viewModel: InsertCannulaViewModel) {
+        self.viewModel = viewModel
+        _phaseClock = State(initialValue: PodInsertCannulaAnimationClock(phase: .init(viewModel.state), start: CACurrentMediaTime()))
+    }
     
     var body: some View {
         GuidePage(content: {
             VStack {
-                LeadingImage("Pod")
+                if verticalSizeClass == .compact {
+                    LeadingImage("Pod")
+                } else {
+                    PodInsertCannulaAnimationView(clock: animationClock)
+                }
 
                 HStack {
-                    InstructionList(instructions: [
-                        LocalizedString("Slide the switch below to start cannula insertion.", comment: "Label text for step one of insert cannula instructions"),
-                        LocalizedString("Wait until insertion is completed.", comment: "Label text for step two of insert cannula instructions"),
-                    ])
-                    .disabled(viewModel.state.instructionsDisabled)
-
+                    if animationClock.synchronizesInstructions {
+                        PodInsertCannulaInstructionList(instructions: instructions, clock: animationClock)
+                    } else {
+                        InstructionList(instructions: instructions)
+                            .disabled(viewModel.state.instructionsDisabled)
+                    }
                 }
                 .padding(.bottom, 8)
             }
@@ -78,10 +90,26 @@ struct InsertCannulaView: View {
             .padding()
         }
         .alert(isPresented: $cancelModalIsPresented) { cancelPairingModal }
+        .onChange(of: PodInsertCannulaAnimationFrame.Phase(viewModel.state)) { _, phase in
+            phaseClock = PodInsertCannulaAnimationClock(phase: phase, start: CACurrentMediaTime())
+        }
         .navigationTitle(LocalizedString("Insert Cannula", comment: "navigation bar title for insert cannula"))
         .navigationBarTitleDisplayMode(.automatic)
         .navigationBarBackButtonHidden(true)
         .navigationBarItems(trailing: cancelButton)
+    }
+
+    private var instructions: [String] {
+        [
+            LocalizedString("Slide the switch below to start cannula insertion.", comment: "Label text for step one of insert cannula instructions"),
+            LocalizedString("Wait until insertion is completed.", comment: "Label text for step two of insert cannula instructions"),
+        ]
+    }
+
+    private var animationClock: PodInsertCannulaAnimationClock {
+        var clock = phaseClock
+        clock.isAnimated = !reduceMotion && verticalSizeClass != .compact
+        return clock
     }
     
     
@@ -102,6 +130,7 @@ struct InsertCannulaView: View {
             }) {
                 actionText
             }
+            .background(PodInsertCannulaActionPulse(clock: animationClock, isCapsule: true))
         } else {
             Button(action: {
                 self.viewModel.continueButtonTapped()
@@ -109,6 +138,7 @@ struct InsertCannulaView: View {
                 actionText
                     .actionButtonStyle(.primary)
             }
+            .background(PodInsertCannulaActionPulse(clock: animationClock, isCapsule: false))
             
         }
     }

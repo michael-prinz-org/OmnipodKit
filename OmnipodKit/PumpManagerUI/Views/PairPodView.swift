@@ -16,11 +16,19 @@ struct PairPodView: View {
     @ObservedObject var viewModel: PairPodViewModel
 
     @State private var cancelModalIsPresented: Bool = false
+    @State private var fillAnimationStart = Date()
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
         GuidePage(content: {
             VStack {
-                LeadingImage(self.viewModel.podType.podBottomTabImage)
+                if verticalSizeClass == .compact {
+                    LeadingImage(self.viewModel.podType.podBottomTabImage)
+                } else {
+                    PodFillAnimationView(podImageName: self.viewModel.podType.podBottomTabImage, clock: fillAnimationClock)
+                }
 
                 let podTypeDescription = self.viewModel.podType.description
                 Text(podTypeDescription)
@@ -28,25 +36,13 @@ struct PairPodView: View {
                 Spacer()
                 Spacer()
                 HStack {
-                    InstructionList(instructions: self.viewModel.podType.isEros ?
-                        [
-                            String(format: LocalizedString("Fill a new %1$@ pod with U-100 Insulin (leave %2$@ needle cap on). Listen for 2 beeps.",
-                                comment: "Label text for step 1 of Eros pair pod instructions (1: pod type name) (2: pod tab color"),
-                                   podTypeDescription, self.viewModel.podType.tabColor),
-                            LocalizedString("Keep the RileyLink about 6 inches from the pod during pairing.",
-                                comment: "Label text for step 2 of Eros pair pod instructions")
-                        ]
-                            :
-                        [
-                            String(format: LocalizedString("Fill a new %1$@ pod with U-100 Insulin (leave %2$@ needle cap on).",
-                                comment: "Label text for step 1 of non-Eros pair pod instructions (1: pod type name) (2: pod tab color"),
-                                   podTypeDescription, self.viewModel.podType.tabColor),
-                            LocalizedString("Listen for 2 beeps.",
-                                comment: "Label text for step 2 of non-Eros pair pod instructions")
-                        ]
-                    )
-                    .disabled(viewModel.state.instructionsDisabled)
+                    if instructionsFollowAnimation {
+                        PodFillInstructionList(instructions: pairingInstructions, clock: fillAnimationClock)
+                    } else {
+                        InstructionList(instructions: pairingInstructions)
+                    }
                 }
+                .disabled(viewModel.state.instructionsDisabled)
                 .padding(.bottom, 8)
             }
             .accessibility(sortPriority: 1)
@@ -93,6 +89,7 @@ struct PairPodView: View {
                             .accessibility(label: Text(self.viewModel.state.actionButtonAccessibilityLabel))
                             .actionButtonStyle(.primary)
                     }
+                    .background(PodFillButtonPulse(clock: instructionsFollowAnimation ? fillAnimationClock : .paused(at: 0)))
                     .disabled(self.viewModel.state.isProcessing)
                     .zIndex(1)
                 }
@@ -118,6 +115,38 @@ struct PairPodView: View {
         .navigationBarBackButtonHidden(self.viewModel.backButtonHidden)
         .navigationBarItems(trailing: self.viewModel.state.navBarVisible ? cancelButton : nil)
 
+    }
+
+    private var pairingInstructions: [String] {
+        let podTypeDescription = viewModel.podType.description
+        if viewModel.podType.isEros {
+            return [
+                String(format: LocalizedString("Fill a new %1$@ pod with U-100 Insulin (leave %2$@ needle cap on). Listen for 2 beeps.",
+                    comment: "Label text for step 1 of Eros pair pod instructions (1: pod type name) (2: pod tab color"),
+                       podTypeDescription, viewModel.podType.tabColor),
+                LocalizedString("Keep the RileyLink about 6 inches from the pod during pairing.",
+                    comment: "Label text for step 2 of Eros pair pod instructions")
+            ]
+        }
+        return [
+            String(format: LocalizedString("Fill a new %1$@ pod with U-100 Insulin (leave %2$@ needle cap on).",
+                comment: "Label text for step 1 of non-Eros pair pod instructions (1: pod type name) (2: pod tab color"),
+                   podTypeDescription, viewModel.podType.tabColor),
+            LocalizedString("Listen for 2 beeps.",
+                comment: "Label text for step 2 of non-Eros pair pod instructions")
+        ]
+    }
+
+    private var fillAnimationClock: PodFillAnimationClock {
+        guard case .ready = viewModel.state, verticalSizeClass != .compact else {
+            return .paused(at: 0)
+        }
+        return reduceMotion ? .paused(at: PodFillAnimationFrame.reducedMotionTime) : .running(since: fillAnimationStart)
+    }
+
+    // Eros instructions don't map onto the fill/beep steps of the animation.
+    private var instructionsFollowAnimation: Bool {
+        !viewModel.podType.isEros && fillAnimationClock.isRunning
     }
         
     var cancelButton: some View {

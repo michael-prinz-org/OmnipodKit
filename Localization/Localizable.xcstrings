@@ -10093,6 +10093,12 @@
     "blue" : {
       "comment" : "Tab color for DASH Pods",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Blaue"
+          }
+        },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
@@ -13965,6 +13971,12 @@
     "clear" : {
       "comment" : "Tab color for Classic and Omnipod 5 Pods",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Durchsichtige"
+          }
+        },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
@@ -57991,7 +58003,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nadelkappe %@ entfernen und Kanüle überprüfen. Dann die Papierunterlage entfernen."
+            "value" : "%@ Nadelkappe entfernen und Kanüle überprüfen. Dann die Papierunterlage entfernen."
           }
         },
         "en" : {
@@ -75949,7 +75961,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Warte bis die Kanüle einführt ist."
+            "value" : "Warte, bis die Kanüle eingeführt ist."
           }
         },
         "en" : {
