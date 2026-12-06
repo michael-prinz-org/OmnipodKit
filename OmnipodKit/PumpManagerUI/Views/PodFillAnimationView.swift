@@ -116,13 +116,237 @@ struct PodFillAnimationFrame {
     }
 }
 
+/// One moment of the priming animation: a lens over the pod shows a cut through it, the plunger stepping forward and the pump
+/// clicking once per prime pulse, insulin filling the fluid path and dripping from the cannula inside the needle cap.
+/// The lens rim has one segment per pulse. Unlike fill it does not loop: it follows the pairing view model state.
+struct PodPrimeAnimationFrame {
+    enum Phase: Equatable {
+        /// Prime command sent, finish time not known yet.
+        case starting
+        case priming(finishTime: CFTimeInterval)
+        case finished
+
+        init?(_ state: PairPodViewModel.PairPodViewModelState) {
+            switch state {
+            case .priming(let finishTime):
+                if let finishTime {
+                    self = .priming(finishTime: finishTime)
+                } else {
+                    self = .starting
+                }
+            case .finished:
+                self = .finished
+            default:
+                return nil
+            }
+        }
+    }
+
+    static let pulseInterval: TimeInterval = Pod.secondsPerPrimePulse
+    static let pulseCount = Int((Pod.primeUnits * Pod.pulsesPerUnit).rounded())
+    /// The prime bolus plus the margin PodCommsSession.prime() adds to its finish time.
+    static let primeDuration: TimeInterval = Pod.primeUnits / Pod.primeDeliveryRate + 3
+    static let dropTravel: TimeInterval = 0.9
+    /// Share of the pulses it takes for insulin to fill the fluid path.
+    static let pathFillShare: Double = 0.45
+
+    let phase: Phase
+    /// Seconds since `phase` began.
+    let elapsed: TimeInterval
+    /// Seconds since the lens first appeared.
+    let lensElapsed: TimeInterval
+    /// Seconds since the pod started its prime pulses, known once it reported the finish time.
+    let primeElapsed: TimeInterval?
+    let reduceMotion: Bool
+
+    private func progress(_ start: Double, _ end: Double) -> Double {
+        PodAttachAnimationFrame.progress(elapsed, from: start, to: end)
+    }
+
+    private var isPumping: Bool {
+        guard case .priming = phase, let primeElapsed else {
+            return false
+        }
+        return !reduceMotion && primeElapsed < Double(Self.pulseCount) * Self.pulseInterval
+    }
+
+    // MARK: Pulses and units
+
+    /// Prime pulses given so far.
+    var pulses: Int {
+        switch phase {
+        case .starting:
+            return 0
+        case .priming:
+            guard let primeElapsed else {
+                return 0
+            }
+            return min(Self.pulseCount, max(0, Int(primeElapsed / Self.pulseInterval) + 1))
+        case .finished:
+            return Self.pulseCount
+        }
+    }
+
+    var pulseProgress: Double { Double(pulses) / Double(Self.pulseCount) }
+
+    /// Units delivered so far, nil while the pod has not said when it started.
+    var unitsDelivered: Double? {
+        if phase == .starting {
+            return nil
+        }
+        return Double(pulses) / Pod.pulsesPerUnit
+    }
+
+    /// How far insulin has filled the fluid path from the pump to the cannula, 0 to 1.
+    var pathFill: Double {
+        let continuous: Double
+        if let primeElapsed, case .priming = phase {
+            continuous = primeElapsed / (Double(Self.pulseCount) * Self.pulseInterval)
+        } else {
+            continuous = pulseProgress
+        }
+        let x = min(1, max(0, continuous / Self.pathFillShare))
+        return 1 - pow(1 - x, 2)
+    }
+
+    // MARK: Motion
+
+    /// Seconds since the current prime pulse.
+    private var pulseElapsed: TimeInterval { (primeElapsed ?? 0).truncatingRemainder(dividingBy: Self.pulseInterval) }
+
+    /// The click of each prime pulse, 0 to 1.
+    var click: Double? {
+        guard isPumping && pulseElapsed < 0.45 else {
+            return nil
+        }
+        return pulseElapsed / 0.45
+    }
+
+    /// Plunger and pump push of the current pulse, 0 to 1.
+    var push: Double {
+        guard let click, click < 0.5 else {
+            return 0
+        }
+        return sin(.pi * click / 0.5)
+    }
+
+    /// Insulin drops on their way along the fluid path, 0 at the pump and 1 at the cannula.
+    var drops: [Double] {
+        guard isPumping, let primeElapsed else {
+            return []
+        }
+        let last = Int(primeElapsed / Self.pulseInterval)
+        let first = max(0, Int(((primeElapsed - Self.dropTravel) / Self.pulseInterval).rounded(.down)))
+        guard first <= last else {
+            return []
+        }
+        return (first...last).compactMap { pulse in
+            let travel = (primeElapsed - Double(pulse) * Self.pulseInterval) / Self.dropTravel
+            // A drop only gets as far as the insulin has reached.
+            return travel >= 0 && travel < 1 && travel <= pathFill + 0.05 ? travel : nil
+        }
+    }
+
+    /// The drop forming at the cannula tip and falling off, 0 to 1, once the fluid path is full.
+    var outletDrop: Double? {
+        guard isPumping, pathFill >= 1, let primeElapsed, primeElapsed >= Self.dropTravel else {
+            return nil
+        }
+        let sinceArrival = (primeElapsed - Self.dropTravel).truncatingRemainder(dividingBy: Self.pulseInterval)
+        return sinceArrival < 0.6 ? sinceArrival / 0.6 : nil
+    }
+
+    var podBounce: Double {
+        guard let click, click < 0.4 else {
+            return 0
+        }
+        return 0.3 * sin(.pi * click / 0.4)
+    }
+
+    /// Breathing of the rim while waiting for the pod to report its finish time.
+    var waitingPulse: Double {
+        guard phase == .starting && !reduceMotion else {
+            return 0
+        }
+        return 0.5 - 0.5 * cos(2 * .pi * elapsed / 1.6)
+    }
+
+    var podGlow: Double {
+        switch phase {
+        case .starting:
+            return 0.15 + 0.35 * waitingPulse
+        case .priming:
+            return 0.25 + 0.35 * pulseProgress + (click.map { 0.2 * (1 - $0) } ?? 0)
+        case .finished:
+            return reduceMotion ? 0.3 : 0.6 - 0.3 * progress(0.4, 1.6)
+        }
+    }
+
+    /// The lens pops open when priming starts.
+    var lens: Double {
+        reduceMotion ? 1 : PodAttachAnimationFrame.easeOutBack(PodAttachAnimationFrame.progress(lensElapsed, from: 0, to: 0.5))
+    }
+
+    /// Check mark on the lens once priming is done.
+    var badge: Double {
+        guard phase == .finished else {
+            return 0
+        }
+        return reduceMotion ? 1 : PodAttachAnimationFrame.easeOutBack(progress(0.15, 0.55))
+    }
+}
+
+/// The current priming phase, when it began and when the lens first appeared; frames are derived from it at render time.
+struct PodPrimeAnimationClock {
+    let phase: PodPrimeAnimationFrame.Phase
+    let start: CFTimeInterval
+    let lensStart: CFTimeInterval
+    /// False for Reduce Motion: the scene updates its counts but does not move.
+    var isAnimated = true
+
+    init(phase: PodPrimeAnimationFrame.Phase, start: CFTimeInterval, lensStart: CFTimeInterval? = nil) {
+        self.phase = phase
+        self.start = start
+        self.lensStart = lensStart ?? start
+    }
+
+    func frame(at now: CFTimeInterval = CACurrentMediaTime()) -> PodPrimeAnimationFrame {
+        var primeElapsed: TimeInterval?
+        if case .priming(let finishTime) = phase {
+            // The finish time includes the margin after the last pulse, so the pulses began a full prime duration before it.
+            primeElapsed = max(0, now - (finishTime - PodPrimeAnimationFrame.primeDuration))
+        }
+        return PodPrimeAnimationFrame(
+            phase: phase,
+            elapsed: max(0, now - start),
+            lensElapsed: max(0, now - lensStart),
+            primeElapsed: primeElapsed,
+            reduceMotion: !isAnimated
+        )
+    }
+}
+
 struct PodFillAnimationView: View {
     let podImageName: String
     let clock: PodFillAnimationClock
+    /// While priming, the scene shows the lens with the pod pumping insulin to the cannula instead of the fill steps.
+    var primeClock: PodPrimeAnimationClock? = nil
+
+    /// Priming keeps the pulse count current even without motion, so it then ticks once a second.
+    private var schedule: AnimationTimelineSchedule {
+        if let primeClock {
+            return .animation(minimumInterval: primeClock.isAnimated ? nil : 1, paused: false)
+        }
+        return .animation(paused: !clock.isRunning)
+    }
 
     var body: some View {
-        TimelineView(.animation(paused: !clock.isRunning)) { context in
-            PodFillSceneView(moment: PodFillAnimationFrame(time: clock.time(at: context.date)), podImageName: podImageName)
+        TimelineView(schedule) { context in
+            PodFillSceneView(
+                moment: PodFillAnimationFrame(time: clock.time(at: context.date)),
+                prime: primeClock?.frame(),
+                podImageName: podImageName
+            )
         }
         .frame(maxWidth: .infinity)
         .padding(.top)
@@ -225,6 +449,11 @@ private enum PodFillScene {
     static let syringeScale: CGFloat = 1.4
     static let syringeCanvas = CGSize(width: 40, height: 240)
     static let soundWaveCenter = CGPoint(x: 150, y: 272)
+    /// Pump in the middle of the pod, measured at (160, 98) on the @2x asset.
+    static let pump = CGPoint(x: 109.2, y: 66.9)
+    /// Priming lens above the pod, in scene coordinates.
+    static let lensCenter = CGPoint(x: 100, y: 96)
+    static let lensRadius: CGFloat = 70
 }
 
 private struct Vector3 {
@@ -245,7 +474,7 @@ private struct PodFillSceneGeometry {
     let podTransform: ProjectionTransform
     let syringeTransform: ProjectionTransform
 
-    init(moment: PodFillAnimationFrame) {
+    init(moment: PodFillAnimationFrame, bounce: Double) {
         let turn = CGFloat(PodFillScene.turn.radians)
         let tilt = CGFloat(PodFillScene.tilt.radians)
         // Pod plane: turned about z, then tilted back about x; z points towards the viewer.
@@ -256,7 +485,7 @@ private struct PodFillSceneGeometry {
         let center = Vector3(
             x: PodFillScene.podCenter.x - PodFillScene.vanishingPoint.x,
             y: PodFillScene.podCenter.y - PodFillScene.vanishingPoint.y,
-            z: PodFillScene.bounceHeight * CGFloat(moment.podBounce)
+            z: PodFillScene.bounceHeight * CGFloat(bounce)
         )
         let podOrigin = center + u * (-PodFillScene.podSize.width / 2) + v * (-PodFillScene.podSize.height / 2)
         podTransform = Self.projection(origin: podOrigin, u: u, v: v)
@@ -266,6 +495,16 @@ private struct PodFillSceneGeometry {
         let tipHeight = PodFillScene.syringeScale * CGFloat(moment.needleTipHeight)
         let syringeOrigin = port + u * (-PodFillScene.syringeCanvas.width / 2) + normal * (PodFillScene.syringeCanvas.height + tipHeight)
         syringeTransform = Self.projection(origin: syringeOrigin, u: u, v: normal * -1)
+    }
+
+    /// Where a point of the pod image ends up in the scene.
+    func scenePoint(onPod point: CGPoint) -> CGPoint {
+        let m = podTransform
+        let w = point.x * m.m13 + point.y * m.m23 + m.m33
+        return CGPoint(
+            x: (point.x * m.m11 + point.y * m.m21 + m.m31) / w,
+            y: (point.x * m.m12 + point.y * m.m22 + m.m32) / w
+        )
     }
 
     /// Perspective projection of a flat view whose x axis runs along `u` and y axis along `v`.
@@ -288,39 +527,70 @@ private struct PodFillSceneGeometry {
 
 private struct PodFillSceneView: View {
     let moment: PodFillAnimationFrame
+    let prime: PodPrimeAnimationFrame?
     let podImageName: String
 
     var body: some View {
-        let geometry = PodFillSceneGeometry(moment: moment)
+        let geometry = PodFillSceneGeometry(moment: moment, bounce: prime?.podBounce ?? moment.podBounce)
         ZStack(alignment: .topLeading) {
             pod
                 .projectionEffect(geometry.podTransform)
-            Canvas { context, _ in
-                PodFillSyringe.draw(in: &context, fill: moment.syringeFill, hiddenNeedleLength: max(0, -moment.needleTipHeight))
+            if prime == nil {
+                Canvas { context, _ in
+                    PodFillSyringe.draw(in: &context, fill: moment.syringeFill, hiddenNeedleLength: max(0, -moment.needleTipHeight))
+                }
+                .frame(width: PodFillScene.syringeCanvas.width, height: PodFillScene.syringeCanvas.height)
+                .opacity(moment.syringeOpacity)
+                .projectionEffect(geometry.syringeTransform)
+                Canvas { context, _ in
+                    drawSoundWaves(in: &context)
+                }
+                .frame(width: PodFillScene.size.width, height: PodFillScene.size.height)
+            } else if let prime {
+                let callout = geometry.scenePoint(onPod: PodFillScene.pump)
+                Canvas { context, _ in
+                    PodPrimeLens.draw(in: &context, moment: prime, callout: callout)
+                }
+                .frame(width: PodFillScene.size.width, height: PodFillScene.size.height)
             }
-            .frame(width: PodFillScene.syringeCanvas.width, height: PodFillScene.syringeCanvas.height)
-            .opacity(moment.syringeOpacity)
-            .projectionEffect(geometry.syringeTransform)
-            Canvas { context, _ in
-                drawSoundWaves(in: &context)
-            }
-            .frame(width: PodFillScene.size.width, height: PodFillScene.size.height)
         }
         .frame(width: PodFillScene.size.width, height: PodFillScene.size.height, alignment: .topLeading)
     }
 
     private var pod: some View {
-        let glow = moment.podGlow
+        let glow = prime?.podGlow ?? moment.podGlow
         return ZStack(alignment: .topLeading) {
             Image(frameworkImage: podImageName, decorative: true)
                 .resizable()
                 .frame(width: PodFillScene.podSize.width, height: PodFillScene.podSize.height)
                 .shadow(color: Color.accentColor.opacity(0.75 * glow), radius: CGFloat(2 + 6 * glow))
             Canvas { context, _ in
-                drawPortMarks(in: &context)
+                if let prime {
+                    drawPumpMarks(prime, in: &context)
+                } else {
+                    drawPortMarks(in: &context)
+                }
             }
         }
         .frame(width: PodFillScene.podSize.width, height: PodFillScene.podSize.height, alignment: .topLeading)
+    }
+
+    /// Ring marking the pump the lens looks into, and a ripple with each prime pulse.
+    private func drawPumpMarks(_ prime: PodPrimeAnimationFrame, in context: inout GraphicsContext) {
+        let pump = PodFillScene.pump
+        context.stroke(
+            Path(ellipseIn: CGRect(x: pump.x - 6, y: pump.y - 6, width: 12, height: 12)),
+            with: .color(Color.accentColor.opacity(0.9 * min(1, prime.lens))),
+            lineWidth: 1.6
+        )
+        if let click = prime.click {
+            let radius = CGFloat(6 + 9 * click)
+            context.stroke(
+                Path(ellipseIn: CGRect(x: pump.x - radius, y: pump.y - radius, width: 2 * radius, height: 2 * radius)),
+                with: .color(Color.accentColor.opacity(0.8 * (1 - click))),
+                lineWidth: 1.6
+            )
+        }
     }
 
     private func drawPortMarks(in context: inout GraphicsContext) {
@@ -378,6 +648,247 @@ private struct PodFillSceneView: View {
                 }
             }
         }
+    }
+}
+
+/// Lens over the pod during priming: a schematic cut with reservoir and plunger, pump, fluid path and the cannula in the
+/// needle cap, a units counter, and a rim with one segment per prime pulse.
+private enum PodPrimeLens {
+    private static let insulin = color(0x2EA8F5)
+    private static let dropCore = color(0x0A78C8)
+    private static let outline = color(0x9AA4AE)
+    /// Fluid path from the pump to the cannula, in lens coordinates.
+    private static let fluidPath: [CGPoint] = [
+        CGPoint(x: -4, y: -14), CGPoint(x: 10, y: -14), CGPoint(x: 10, y: -2), CGPoint(x: 20, y: -2),
+        CGPoint(x: 20, y: -14), CGPoint(x: 32, y: -14), CGPoint(x: 32, y: 22)
+    ]
+    private static let fluidPathLength: CGFloat = zip(fluidPath, fluidPath.dropFirst()).reduce(0) { $0 + distance($1.0, $1.1) }
+    private static let cannulaTip = CGPoint(x: 32, y: 36)
+
+    private static let unitsFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.minimumFractionDigits = 2
+        formatter.maximumFractionDigits = 2
+        return formatter
+    }()
+
+    static func draw(in context: inout GraphicsContext, moment: PodPrimeAnimationFrame, callout: CGPoint) {
+        let scale = CGFloat(moment.lens)
+        guard scale > 0 else {
+            return
+        }
+        let center = PodFillScene.lensCenter
+        let radius = PodFillScene.lensRadius
+
+        // Dashed line from the lens to the pump on the pod.
+        let lineStart = CGPoint(x: center.x + (callout.x - center.x) * 0.55, y: center.y + (callout.y - center.y) * 0.55)
+        context.stroke(
+            line(from: lineStart, to: callout),
+            with: .color(Color.accentColor.opacity(0.6 * min(1, Double(scale)))),
+            style: StrokeStyle(lineWidth: 1.4, dash: [3, 3])
+        )
+
+        context.translateBy(x: center.x, y: center.y)
+        context.scaleBy(x: scale, y: scale)
+
+        let lens = Path(ellipseIn: CGRect(x: -radius, y: -radius, width: 2 * radius, height: 2 * radius))
+        context.drawLayer { layer in
+            layer.addFilter(.shadow(color: Color.black.opacity(0.18), radius: 6))
+            layer.fill(lens, with: .color(color(0xF4F7FA)))
+        }
+
+        context.drawLayer { layer in
+            layer.clip(to: lens)
+            drawCut(in: &layer, moment: moment)
+            drawCounter(in: &layer, moment: moment)
+        }
+
+        drawRim(in: &context, moment: moment, radius: radius)
+
+        if moment.badge > 0 {
+            context.drawLayer { layer in
+                layer.translateBy(x: 48, y: 48)
+                layer.scaleBy(x: CGFloat(moment.badge), y: CGFloat(moment.badge))
+                PodAttachScene.drawCheckBadge(radius: 13, lineWidth: 2.6, in: &layer)
+            }
+        }
+    }
+
+    private static func drawCut(in context: inout GraphicsContext, moment: PodPrimeAnimationFrame) {
+        let housing = Path(roundedRect: CGRect(x: -62, y: -40, width: 124, height: 58), cornerRadius: 16)
+        context.fill(housing, with: .color(.white))
+        context.stroke(housing, with: .color(color(0xC9D0D7)), lineWidth: 1.2)
+
+        // Reservoir with the plunger stepping forward pulse by pulse.
+        let barrel = CGRect(x: -56, y: -26, width: 46, height: 24)
+        let barrelPath = Path(roundedRect: barrel, cornerRadius: 5)
+        context.fill(barrelPath, with: .color(color(0xEEF3F8)))
+        let plungerX = barrel.minX + 4 + 8 * CGFloat(moment.pulseProgress)
+        context.fill(Path(CGRect(x: plungerX + 4, y: barrel.minY + 2, width: barrel.maxX - 2 - (plungerX + 4), height: barrel.height - 4)), with: .color(insulin.opacity(0.55)))
+        context.fill(Path(CGRect(x: plungerX, y: barrel.minY + 1.5, width: 4, height: barrel.height - 3)), with: .color(color(0x3A3D42)))
+        context.fill(Path(CGRect(x: barrel.minX - 6, y: barrel.midY - 2, width: plungerX - barrel.minX + 6, height: 4)), with: .color(color(0xBFC7CF)))
+        context.stroke(barrelPath, with: .color(outline), lineWidth: 1.2)
+        context.stroke(line(from: CGPoint(x: barrel.maxX, y: -14), to: CGPoint(x: -4, y: -14)), with: .color(insulin.opacity(0.9)), lineWidth: 3)
+
+        // Pump, lighting up with each pulse.
+        let pump = Path(roundedRect: CGRect(x: -8, y: -24, width: 8, height: 20), cornerRadius: 2)
+        let push = moment.push
+        context.fill(pump, with: .color(push > 0 ? Color.accentColor.opacity(0.25 + 0.5 * push) : color(0xDDE3E9)))
+        context.stroke(pump, with: .color(outline), lineWidth: 1)
+
+        // Fluid path: empty, then filled up to a glowing front.
+        let round = StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round)
+        context.stroke(fluidPath(upTo: 1), with: .color(color(0xD3DAE1)), style: round)
+        context.stroke(fluidPath(upTo: 1), with: .color(.white), style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+        if moment.pathFill > 0 {
+            context.stroke(fluidPath(upTo: moment.pathFill), with: .color(insulin.opacity(0.9)), style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+            if moment.pathFill < 1 {
+                let front = point(onFluidPath: moment.pathFill)
+                context.fill(
+                    Path(ellipseIn: CGRect(x: front.x - 6, y: front.y - 6, width: 12, height: 12)),
+                    with: .radialGradient(Gradient(colors: [insulin.opacity(0.9), insulin.opacity(0)]), center: front, startRadius: 0, endRadius: 6)
+                )
+            }
+        }
+        for travel in moment.drops {
+            let center = point(onFluidPath: travel)
+            let opacity = travel < 0.85 ? 1 : (1 - travel) / 0.15
+            context.fill(Path(ellipseIn: CGRect(x: center.x - 2.2, y: center.y - 2.2, width: 4.4, height: 4.4)), with: .color(Color.white.opacity(opacity)))
+            context.fill(Path(ellipseIn: CGRect(x: center.x - 1.4, y: center.y - 1.4, width: 2.8, height: 2.8)), with: .color(dropCore.opacity(opacity)))
+        }
+
+        // Needle cap with the cannula, and the drop at its tip.
+        context.fill(Path(roundedRect: CGRect(x: 22, y: 14, width: 20, height: 36), cornerRadius: 5), with: .color(color(0x1E78E6, opacity: 0.85)))
+        context.stroke(line(from: CGPoint(x: 32, y: 18), to: cannulaTip), with: .color(color(0xE8EEF3)), lineWidth: 2.4)
+        if let drop = moment.outletDrop {
+            if drop < 0.55 {
+                let r = CGFloat(1 + 2.6 * drop / 0.55)
+                context.fill(Path(ellipseIn: CGRect(x: cannulaTip.x - r, y: cannulaTip.y + 1, width: 2 * r, height: 2 * r)), with: .color(insulin))
+            } else {
+                let k = (drop - 0.55) / 0.45
+                let r = CGFloat(3.2 * (1 - 0.3 * k))
+                let y = cannulaTip.y + 4.6 + CGFloat(7 * k * k)
+                context.fill(Path(ellipseIn: CGRect(x: cannulaTip.x - r, y: y - r, width: 2 * r, height: 2 * r)), with: .color(insulin.opacity(1 - k)))
+            }
+        }
+        if moment.phase == .finished {
+            context.fill(Path(ellipseIn: CGRect(x: cannulaTip.x - 3, y: cannulaTip.y + 1, width: 6, height: 6)), with: .color(insulin.opacity(0.9)))
+        }
+
+        // "click" rising from the pump with each pulse.
+        if let click = moment.click {
+            context.draw(
+                Text(LocalizedString("click", comment: "Sound of a pod pump pulse, shown in the priming animation"))
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(Color.accentColor.opacity(1 - click)),
+                at: CGPoint(x: -4, y: -33 - 8 * CGFloat(click))
+            )
+        }
+    }
+
+    private static func drawCounter(in context: inout GraphicsContext, moment: PodPrimeAnimationFrame) {
+        let units = moment.unitsDelivered.map(formatUnits) ?? "…"
+        context.draw(
+            Text(units)
+                .font(.system(size: 13, weight: .semibold))
+                .monospacedDigit()
+                .foregroundColor(moment.phase == .finished ? Color(UIColor.systemGreen) : color(0x3A3A3C)),
+            at: CGPoint(x: -8, y: 36)
+        )
+        let total = String(format: LocalizedString("of %@", comment: "Total prime amount under the units counter of the priming animation (1: amount with unit)"), formatUnits(Pod.primeUnits))
+        context.draw(
+            Text(total)
+                .font(.system(size: 10))
+                .foregroundColor(Color(UIColor.systemGray)),
+            at: CGPoint(x: -8, y: 50)
+        )
+    }
+
+    private static func drawRim(in context: inout GraphicsContext, moment: PodPrimeAnimationFrame, radius: CGFloat) {
+        let rim = Path(ellipseIn: CGRect(x: -radius, y: -radius, width: 2 * radius, height: 2 * radius))
+        context.stroke(rim, with: .color(.white), lineWidth: 7)
+
+        let count = PodPrimeAnimationFrame.pulseCount
+        let pulses = moment.pulses
+        let gap = 0.9 * Double.pi / 180
+        for index in 0..<count {
+            let start = -Double.pi / 2 + 2 * Double.pi * Double(index) / Double(count) + gap / 2
+            let end = -Double.pi / 2 + 2 * Double.pi * Double(index + 1) / Double(count) - gap / 2
+            let segment = Path { path in
+                path.addArc(center: .zero, radius: radius, startAngle: .radians(start), endAngle: .radians(end), clockwise: false)
+            }
+            let segmentColor: Color
+            switch moment.phase {
+            case .finished:
+                segmentColor = Color(UIColor.systemGreen)
+            case .starting:
+                segmentColor = Color.accentColor.opacity(0.12 + 0.25 * moment.waitingPulse)
+            case .priming:
+                segmentColor = index < pulses ? Color.accentColor : color(0xE1E5EA)
+            }
+            var lineWidth: CGFloat = 4
+            if index == pulses - 1, let click = moment.click {
+                lineWidth += 3 * CGFloat(1 - click)
+            }
+            context.stroke(segment, with: .color(segmentColor), lineWidth: lineWidth)
+        }
+    }
+
+    private static func formatUnits(_ units: Double) -> String {
+        let number = unitsFormatter.string(from: NSNumber(value: units)) ?? String(format: "%.2f", units)
+        return String(format: LocalizedString("%@ U", comment: "Format string for total delivery on pod details screen"), number)
+    }
+
+    private static func point(onFluidPath t: Double) -> CGPoint {
+        var remaining = CGFloat(t) * fluidPathLength
+        for (a, b) in zip(fluidPath, fluidPath.dropFirst()) {
+            let length = distance(a, b)
+            if remaining <= length {
+                let k = remaining / length
+                return CGPoint(x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k)
+            }
+            remaining -= length
+        }
+        return fluidPath[fluidPath.count - 1]
+    }
+
+    private static func fluidPath(upTo end: Double) -> Path {
+        Path { path in
+            path.move(to: fluidPath[0])
+            var remaining = CGFloat(end) * fluidPathLength
+            for (a, b) in zip(fluidPath, fluidPath.dropFirst()) {
+                let length = distance(a, b)
+                if remaining >= length {
+                    path.addLine(to: b)
+                    remaining -= length
+                } else {
+                    let k = remaining / length
+                    path.addLine(to: CGPoint(x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k))
+                    break
+                }
+            }
+        }
+    }
+
+    private static func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        hypot(b.x - a.x, b.y - a.y)
+    }
+
+    private static func line(from start: CGPoint, to end: CGPoint) -> Path {
+        Path { path in
+            path.move(to: start)
+            path.addLine(to: end)
+        }
+    }
+
+    private static func color(_ hex: UInt32, opacity: Double = 1) -> Color {
+        Color(
+            red: Double((hex >> 16) & 0xFF) / 255,
+            green: Double((hex >> 8) & 0xFF) / 255,
+            blue: Double(hex & 0xFF) / 255,
+            opacity: opacity
+        )
     }
 }
 
@@ -503,4 +1014,12 @@ private enum PodFillSyringe {
 
 #Preview {
     PodFillAnimationView(podImageName: "PodBottomBlueTab", clock: .running(since: Date()))
+}
+
+#Preview("Priming") {
+    PodFillAnimationView(
+        podImageName: "PodBottomBlueTab",
+        clock: .paused(at: 0),
+        primeClock: PodPrimeAnimationClock(phase: .priming(finishTime: CACurrentMediaTime() + PodPrimeAnimationFrame.primeDuration), start: CACurrentMediaTime())
+    )
 }

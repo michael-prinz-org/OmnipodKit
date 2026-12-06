@@ -9,6 +9,7 @@
 
 import SwiftUI
 import LoopKitUI
+import QuartzCore
 
 
 struct PairPodView: View {
@@ -17,9 +18,18 @@ struct PairPodView: View {
 
     @State private var cancelModalIsPresented: Bool = false
     @State private var fillAnimationStart = Date()
+    @State private var primePhaseClock: PodPrimeAnimationClock?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    init(viewModel: PairPodViewModel) {
+        self.viewModel = viewModel
+        // Resuming a pairing goes straight to priming, so the clock may be needed before any state change.
+        _primePhaseClock = State(initialValue: PodPrimeAnimationFrame.Phase(viewModel.state).map {
+            PodPrimeAnimationClock(phase: $0, start: CACurrentMediaTime())
+        })
+    }
 
     var body: some View {
         GuidePage(content: {
@@ -27,7 +37,7 @@ struct PairPodView: View {
                 if verticalSizeClass == .compact {
                     LeadingImage(self.viewModel.podType.podBottomTabImage)
                 } else {
-                    PodFillAnimationView(podImageName: self.viewModel.podType.podBottomTabImage, clock: fillAnimationClock)
+                    PodFillAnimationView(podImageName: self.viewModel.podType.podBottomTabImage, clock: fillAnimationClock, primeClock: primeAnimationClock)
                 }
 
                 let podTypeDescription = self.viewModel.podType.description
@@ -110,6 +120,11 @@ struct PairPodView: View {
             .padding()
         }
         .alert(isPresented: $cancelModalIsPresented) { cancelPairingModal }
+        .onChange(of: PodPrimeAnimationFrame.Phase(viewModel.state)) { _, phase in
+            let now = CACurrentMediaTime()
+            // The lens stays open across the priming phases and only pops in when priming first shows.
+            primePhaseClock = phase.map { PodPrimeAnimationClock(phase: $0, start: now, lensStart: primePhaseClock?.lensStart) }
+        }
 
         .navigationBarTitleDisplayMode(.automatic)
         .navigationBarBackButtonHidden(self.viewModel.backButtonHidden)
@@ -142,6 +157,14 @@ struct PairPodView: View {
             return .paused(at: 0)
         }
         return reduceMotion ? .paused(at: PodFillAnimationFrame.reducedMotionTime) : .running(since: fillAnimationStart)
+    }
+
+    private var primeAnimationClock: PodPrimeAnimationClock? {
+        guard var clock = primePhaseClock else {
+            return nil
+        }
+        clock.isAnimated = !reduceMotion
+        return clock
     }
 
     // Eros instructions don't map onto the fill/beep steps of the animation.

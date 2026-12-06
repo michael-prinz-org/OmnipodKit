@@ -4253,6 +4253,30 @@
         }
       }
     },
+    "click" : {
+      "comment" : "Sound of a pod pump pulse, shown in the priming animation",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "klick"
+          }
+        }
+      }
+    },
+    "of %@" : {
+      "comment" : "Total prime amount under the units counter of the priming animation (1: amount with unit)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "von %@"
+          }
+        }
+      }
+    },
     "%@ U" : {
       "comment" : "Format string for total delivery on pod details screen",
       "extractionState" : "manual",
