@@ -60,6 +60,7 @@ class BlePodComms: PodComms {
             bluetoothManager.disconnectFromDevice(uuidString: manager.peripheral.identifier.uuidString)
         }
         manager = nil
+        needsSessionEstablishment = false
         super.forgetPod()
     }
 
@@ -202,7 +203,7 @@ class BlePodComms: PodComms {
 
     // Handles negotiating the LTK (if needed), establishing the session and transport,
     // running the AssignVesion command, and then creating the PodState for the pod.
-    private func pairPod(insulinType: InsulinType) throws {
+    private func pairPod(insulinType: InsulinType, acceptingNonInsuletCertificate: Bool) throws {
         // We should already be holding podStateLock during calls to this function, so try() should fail
         assert(!podStateLock.try(), "\(#function) should be invoked while holding podStateLock")
 
@@ -223,7 +224,10 @@ class BlePodComms: PodComms {
             ltk = response.ltk
             signingKey = nil
         case omnipod5Type:
-            let o5LTKExchanger = try O5LTKExchanger(manager: manager, ids: ids)
+            if acceptingNonInsuletCertificate {
+                log.default("User chose to pair with a pod whose certificate is not Insulet's")
+            }
+            let o5LTKExchanger = try O5LTKExchanger(manager: manager, ids: ids, acceptsNonInsuletCertificate: acceptingNonInsuletCertificate)
             response = try o5LTKExchanger.o5negotiateLTK()
             ltk = response.ltk
             signingKey = try? O5CertificateStore(controllerId: myId).signingKey.rawRepresentation
@@ -274,7 +278,10 @@ class BlePodComms: PodComms {
             ltk: ltk,
             bleIdentifier: manager.peripheral.identifier.uuidString,
             signingKey: signingKey,
+            podAuthenticity: versionResponse.podType.isO5 ? response.podAuthenticity : nil,
         )
+        // Pairing established this connection's session.
+        needsSessionEstablishment = false
 
         // podState setupProgress state should be addressAssigned
 
@@ -308,7 +315,7 @@ class BlePodComms: PodComms {
         case .SessionNegotiationResynchronization(let keys):
             log.bleDebug("@@@ Received EAP SQN resynchronization: %@", keys.synchronizedEapSqn.data.hexadecimalString)
             if podState != nil {
-                let eapSeq = keys.synchronizedEapSqn.toInt()
+                let eapSeq = try keys.synchronizedEapSqn.toInt()
                 log.bleDebug("@@@ Updating EAP SQN to: %d", eapSeq)
                 podState!.bleMessageTransportState.eapSeq = eapSeq
             }
@@ -355,6 +362,7 @@ class BlePodComms: PodComms {
                 throw PodCommsError.diagnosticMessage(str: "Received resynchronization SQN for the second time")
             }
         }
+        needsSessionEstablishment = false
     }
 
     /// Handles executing the required O5 AID setup commands and updates the podState's transport state as needed.
@@ -593,6 +601,7 @@ class BlePodComms: PodComms {
     func blePairAndSetupPod(
         timeZone: TimeZone,
         insulinType: InsulinType,
+        acceptingNonInsuletCertificate: Bool = false,
         messageLogger: MessageLogger?,
         _ block: @escaping (_ result: SessionRunResult) -> Void
     ) {
@@ -618,7 +627,7 @@ class BlePodComms: PodComms {
                     // Fresh pod: full pairing sequence (HELLO + LTK + EAP-AKA)
                     try manager.sendHello(myId: myId)
                     try manager.enableNotifications() // Seemingly this cannot be done before the hello command, or the pod disconnects
-                    try pairPod(insulinType: insulinType)
+                    try pairPod(insulinType: insulinType, acceptingNonInsuletCertificate: acceptingNonInsuletCertificate)
                 } else if !needsSessionEstablishment,
                           let ck = podState?.bleMessageTransportState.ck,
                           !ck.isEmpty {
@@ -662,6 +671,10 @@ class BlePodComms: PodComms {
 
                 block(.success(session: podSession))
             } catch let error as PodCommsError {
+                if case .podCertificateNotGenuine = error {
+                    // Hang up so that pairing again starts over on a new connection.
+                    self?.bluetoothManager.disconnectFromDevice(uuidString: manager.peripheral.identifier.uuidString)
+                }
                 block(.failure(error))
             } catch {
                 block(.failure(PodCommsError.commsError(error: error)))
@@ -706,6 +719,12 @@ class BlePodComms: PodComms {
 
             guard self.podState != nil else {
                 block(.failure(PodCommsError.noPodPaired))
+                return
+            }
+
+            guard !(self.hasLTK && self.needsSessionEstablishment) else {
+                self.log.error("Session '%{public}@' refused: no session established on this connection", name)
+                block(.failure(PodCommsError.podNotConnected))
                 return
             }
 
@@ -827,6 +846,7 @@ extension BlePodComms: PeripheralManagerDelegate {
                 needsSessionEstablishment = false
                 delegate?.podCommsDidEstablishSession(self)
             } catch {
+                omnipodLogDeviceEvent("[CONFIG] session handshake FAILED: \(error)")
                 log.error("Pod session sync error: %{public}@", String(describing: error))
                 throw error
             }

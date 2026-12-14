@@ -10,7 +10,6 @@
 import SwiftUI
 import LoopKitUI
 import LoopKit
-import HealthKit
 
 
 struct ManualTempBasalEntryView: View {
@@ -47,30 +46,12 @@ struct ManualTempBasalEntryView: View {
         return quantityFormatter
     }()
 
-    private var rateUnitsLabel: some View {
-        Text(QuantityFormatter(for: .internationalUnitsPerHour).localizedUnitStringWithPlurality())
-            .foregroundColor(Color(.secondaryLabel))
-    }
-
-    private static let durationFormatter: QuantityFormatter = {
-        let quantityFormatter = QuantityFormatter(for: .hour())
-        quantityFormatter.numberFormatter.minimumFractionDigits = 1
-        quantityFormatter.numberFormatter.maximumFractionDigits = 1
-        quantityFormatter.unitStyle = .long
-        return quantityFormatter
-    }()
-
-    private var durationUnitsLabel: some View {
-        Text(QuantityFormatter(for: .hour()).localizedUnitStringWithPlurality())
-            .foregroundColor(Color(.secondaryLabel))
-    }
-
     func formatRate(_ rate: Double) -> String {
-        return ManualTempBasalEntryView.rateFormatter.string(from: HKQuantity(unit: .internationalUnitsPerHour, doubleValue: rate)) ?? ""
+        return ManualTempBasalEntryView.rateFormatter.string(from: LoopQuantity(unit: .internationalUnitsPerHour, doubleValue: rate)) ?? ""
     }
 
     func formatDuration(_ duration: TimeInterval) -> String {
-        return ManualTempBasalEntryView.durationFormatter.string(from: HKQuantity(unit: .hour(), doubleValue: duration.hours)) ?? ""
+        return DurationWheelPicker.localizedString(from: duration)
     }
 
     var body: some View {
@@ -83,14 +64,20 @@ struct ManualTempBasalEntryView: View {
                         Text(String(format: LocalizedString("%1$@ for %2$@", comment: "Summary string for temporary basal rate configuration page"), formatRate(rateEntered), formatDuration(durationEntered)))
                     }
                     HStack {
-                        ResizeablePicker(selection: $rateEntered,
-                                         data: allowedRates,
-                                         formatter: { formatRate($0) })
-                        ResizeablePicker(selection: $durationEntered,
-                                         data: Pod.supportedTempBasalDurations,
-                                         formatter: { formatDuration($0) })
+                        QuantityPicker(
+                            value: $rateEntered.withUnit(.internationalUnitsPerHour),
+                            unit: .internationalUnitsPerHour,
+                            selectableValues: allowedRates,
+                            formatter: Self.rateFormatter.numberFormatter,
+                            accessibilityLabel: LocalizedString("Rate", comment: "Label text for basal rate summary")
+                        )
+
+                        DurationWheelPicker(
+                            duration: $durationEntered,
+                            selectableDurations: Pod.supportedTempBasalDurations
+                        )
                     }
-                    .frame(maxHeight: 162.0)
+                    .frame(height: 216)
                     .alert(isPresented: $showingMissingConfigAlert, content: { missingConfigAlert })
                     Section {
                         Text(LocalizedString("Your insulin delivery will not be automatically adjusted until the temporary basal rate finishes or is canceled.", comment: "Description text on manual temp basal action sheet"))

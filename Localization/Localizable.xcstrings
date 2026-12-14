@@ -5817,168 +5817,6 @@
         }
       }
     },
-    "%1$@+ %2$@" : {
-      "comment" : "Format string for reservoir level above max measurable threshold. (1: measurable reservoir threshold) (2: units)",
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "cs" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ + %@"
-          }
-        },
-        "fi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "he" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "hu" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ + %@"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "nb" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ + %@"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "pl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "ro" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "sk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ + %@"
-          }
-        },
-        "sl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "sv" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@: %@"
-          }
-        },
-        "tr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "uk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        },
-        "vi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ %@"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@+ %@"
-          }
-        }
-      }
-    },
     "%g U" : {
       "comment" : "Format string for total delivery on pod details screen",
       "extractionState" : "manual",
@@ -9712,6 +9550,12 @@
     "Background keep alive enabled using a silent tune. If silent tune is interrupted by other apps, pod keep alive will stop working. The silent tune consumes extra iPhone battery." : {
       "comment" : "Description for PodKeepAlive.silentTune",
       "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le maintien de l'activité en arrière-plan est activé par une sonnerie silencieuse. Si cette sonnerie est interrompue par d'autres applications, le maintien de l'activité s'arrête. La sonnerie silencieuse consomme davantage de batterie sur l'iPhone."
+          }
+        },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
@@ -9735,6 +9579,12 @@
     "Background keep alive is off (default)." : {
       "comment" : "Description for PodKeepAlive.disabled",
       "localizations" : {
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le maintien de l'activité en arrière-plan est désactivée (par défaut)."
+          }
+        },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
@@ -10123,6 +9973,12 @@
             "value" : "Blaue"
           }
         },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bleu"
+          }
+        },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
@@ -10142,6 +9998,9 @@
           }
         }
       }
+    },
+    "Bluetooth error" : {
+      "comment" : "Error message description for PeripheralManagerError.cbPeripheralError"
     },
     "Bluetooth is powered off" : {
       "comment" : "Error description for BluetoothManagerError.bluetoothNotAvailable(.poweredOff)",
@@ -14001,6 +13860,12 @@
             "value" : "Durchsichtige"
           }
         },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "transparent"
+          }
+        },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14992,6 +14857,9 @@
           }
         }
       }
+    },
+    "Communication with the pod was interrupted." : {
+      "comment" : "Error description for messageIOException"
     },
     "Compiled" : {
       "comment" : "O5 cert source: compiled",
@@ -16711,6 +16579,12 @@
           }
         }
       }
+    },
+    "Could not establish a secure connection to the pod." : {
+      "comment" : "Error description for invalidLTKKey"
+    },
+    "Could not pair with the pod." : {
+      "comment" : "Error description for pairingException"
     },
     "Couldn’t look up the key-management server." : {
       "comment" : "O5 fetch failure: DNS resolution failed, primary line",
@@ -31216,6 +31090,9 @@
         }
       }
     },
+    "Invalid address %1$@, expected %2$@" : {
+      "comment" : "Error message for when unexpected address is received (1: received address) (2: expected address)"
+    },
     "Invalid address 0x%x. Expected 0x%x" : {
       "comment" : "Error message for when unexpected address is received (1: received address) (2: expected address)",
       "extractionState" : "manual",
@@ -35857,6 +35734,9 @@
           }
         }
       }
+    },
+    "Move your iPhone closer to the pod and try again." : {
+      "comment" : "Recovery suggestion for a pod pairing error"
     },
     "NA" : {
       "comment" : "String shown on pod details for last status date when not available.\nString shown on pod details for total delivery when not available.",
@@ -57157,6 +57037,9 @@
         }
       }
     },
+    "Received an unexpected response from the pod." : {
+      "comment" : "Error description for a malformed or unparseable pod response"
+    },
     "Reconnecting..." : {
       "comment" : "A label displayed when a device is connecting.",
       "extractionState" : "manual",
@@ -59744,6 +59627,9 @@
           }
         }
       }
+    },
+    "RF Firmware Version" : {
+      "comment" : "description label for rf firmware version pod details row"
     },
     "RileyLink" : {
       "comment" : "Title string for PodKeepAlive.rileyLink",
@@ -70615,6 +70501,9 @@
           }
         }
       }
+    },
+    "This usually resolves on its own. If it keeps happening, move your iPhone closer to the pod." : {
+      "comment" : "Recovery suggestion for a transient pod communication error"
     },
     "threeNotUsed" : {
       "comment" : "Pod state threeNotUsed",

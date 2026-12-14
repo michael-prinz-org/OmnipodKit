@@ -11,7 +11,6 @@ import SwiftUI
 import LoopKit
 import LoopKitUI
 import RileyLinkBLEKit
-import HealthKit
 
 
 struct OmniSettingsView: View  {
@@ -41,27 +40,6 @@ struct OmniSettingsView: View  {
     @Environment(\.guidanceColors) var guidanceColors
     @Environment(\.insulinTintColor) var insulinTintColor
 
-    private var daysRemaining: Int? {
-        if case .timeRemaining(let remaining, _) = viewModel.lifeState, remaining > .days(1) {
-            return Int(remaining.days)
-        }
-        return nil
-    }
-
-    private var hoursRemaining: Int? {
-        if case .timeRemaining(let remaining, _) = viewModel.lifeState, remaining > .hours(1) {
-            return Int(remaining.hours.truncatingRemainder(dividingBy: 24))
-        }
-        return nil
-    }
-    
-    private var minutesRemaining: Int? {
-        if case .timeRemaining(let remaining, _) = viewModel.lifeState, remaining < .hours(2) {
-            return Int(remaining.minutes.truncatingRemainder(dividingBy: 60))
-        }
-        return nil
-    }
-
     private var wakeUpSummary: String {
         guard let lastPodWakeUpDate = viewModel.lastPodWakeUpDate else {
             return String(viewModel.podWakeUpCount)
@@ -84,22 +62,23 @@ struct OmniSettingsView: View  {
                 Text(self.viewModel.lifeState.localizedLabelText)
                     .foregroundColor(self.viewModel.lifeState.labelColor(using: guidanceColors))
                 Spacer()
-                daysRemaining.map { (days) in
+                viewModel.lifeState.daysRemaining.map { (days) in
                     timeComponent(value: days, units: days == 1 ?
                                   LocalizedString("day", comment: "Unit for singular day in pod life remaining") :
                                     LocalizedString("days", comment: "Unit for plural days in pod life remaining"))
                 }
-                hoursRemaining.map { (hours) in
+                viewModel.lifeState.hoursRemaining.map { (hours) in
                     timeComponent(value: hours, units: hours == 1 ?
                                   LocalizedString("hour", comment: "Unit for singular hour in pod life remaining") :
                                     LocalizedString("hours", comment: "Unit for plural hours in pod life remaining"))
                 }
-                minutesRemaining.map { (minutes) in
+                viewModel.lifeState.minutesRemaining.map { (minutes) in
                     timeComponent(value: minutes, units: minutes == 1 ?
                                   LocalizedString("minute", comment: "Unit for singular minute in pod life remaining") :
                                     LocalizedString("minutes", comment: "Unit for plural minutes in pod life remaining"))
                 }
             }
+            .accessibilityElement(children: .combine)
             ProgressView(progress: CGFloat(self.viewModel.lifeState.progress)).accentColor(self.viewModel.lifeState.progressColor(guidanceColors: guidanceColors))
         }
     }
@@ -127,6 +106,7 @@ struct OmniSettingsView: View  {
                         .font(.system(size: 34))
                         .fixedSize()
                         .foregroundColor(viewModel.suspendResumeButtonColor(guidanceColors: guidanceColors))
+                        .accessibilityHidden(true)
                     FrameworkLocalText("Insulin\nSuspended", comment: "Text shown in insulin delivery space when insulin suspended")
                         .fontWeight(.bold)
                         .fixedSize()
@@ -140,6 +120,7 @@ struct OmniSettingsView: View  {
                             .fixedSize()
                         FrameworkLocalText("U/hr", comment: "Units for showing temp basal rate").foregroundColor(.secondary)
                     }
+                    .accessibilityElement(children: .combine)
                 }
             } else {
                 HStack(alignment: .center) {
@@ -147,6 +128,7 @@ struct OmniSettingsView: View  {
                         .font(.system(size: 34))
                         .fixedSize()
                         .foregroundColor(guidanceColors.critical)
+                        .accessibilityHidden(true)
                     FrameworkLocalText("No\nDelivery", comment: "Text shown in insulin remaining space when no pod is paired")
                         .fontWeight(.bold)
                         .fixedSize()
@@ -189,6 +171,7 @@ struct OmniSettingsView: View  {
                         .font(.system(size: 34))
                         .fixedSize()
                         .foregroundColor(guidanceColors.critical)
+                        .accessibilityHidden(true)
 
                     Text(podError).fontWeight(.bold)
                 } else if let reservoirLevel = viewModel.reservoirLevel, let reservoirLevelHighlightState = viewModel.reservoirLevelHighlightState {
@@ -202,6 +185,7 @@ struct OmniSettingsView: View  {
                         .font(.system(size: 34))
                         .fixedSize()
                         .foregroundColor(guidanceColors.warning)
+                        .accessibilityHidden(true)
                     
                     FrameworkLocalText("No Pod", comment: "Text shown in insulin remaining space when no pod is paired").fontWeight(.bold)
                 }
@@ -219,7 +203,7 @@ struct OmniSettingsView: View  {
         .sheet(isPresented: $showManualTempBasalOptions) {
             ManualTempBasalEntryView(
                 enactBasal: { rate, duration, completion in
-                    viewModel.runTemporaryBasalProgram(unitsPerHour: rate, for: duration) { error in
+                    viewModel.runTemporaryBasalProgram(doseId: nil, unitsPerHour: rate, for: duration) { error in
                         completion(error)
                         if error == nil {
                             showManualTempBasalOptions = false
@@ -284,9 +268,7 @@ struct OmniSettingsView: View  {
                                 // Executed after playTestBeeps() returns or throws
                                 sendingTestBeepsCommand = false
                             }
-                            do {
-                                try await viewModel.playTestBeeps()
-                            }
+                            try? await viewModel.playTestBeeps()
                             // No errors are displayed when using the sound icon to play test beeps.
                             // Pod Diagnostics->Play Test Beeps will play beeps & display any errors.
                         }
@@ -297,6 +279,7 @@ struct OmniSettingsView: View  {
                             .padding(.top,5)
                     }
                     .buttonStyle(PlainButtonStyle())
+                    .accessibilityLabel(LocalizedString("Play Test Beeps", comment: "Accessibility label for the button that plays test beeps"))
                     // Not gated on hasConnection. That var means different things by pod type — the
                     // pod link for BLE pods, whether ANY RileyLink is connected (independent of pod
                     // availability) for Eros; see OmniPumpManager.hasConnection. In neither case does
@@ -377,9 +360,10 @@ struct OmniSettingsView: View  {
             }
 
             let lifeState = self.viewModel.lifeState
+            let nextAction = lifeState.nextPodLifecycleAction
             Section(header: SectionHeader(label: LocalizedString("Actions", comment: "Section header for Actions section"))) {
-                // If need to pair a pod, display this as the only action
-                if lifeState.nextPodLifecycleAction == .pairAndPrime {
+                // If need to pair a pod or finish its setup, display this as the only available action
+                if nextAction == .pairAndPrime || nextAction == .confirmAttachment || nextAction == .insertCannula {
                     Section() {
                         Button(action: {
                             if self.viewModel.podType == unknownOmnipodType {
@@ -396,9 +380,11 @@ struct OmniSettingsView: View  {
                                     self.viewModel.refreshO5IdsFromCertStore()
                                 }
                             } else {
-                                self.viewModel.navigateTo?(.pairAndPrime)
+                                // Either .pairAndPrime, .confirmAttachment or .insertCannula
+                                self.viewModel.navigateTo?(nextAction)
                             }
                         }) {
+                            // Either "Pair Pod" or "Finish Setup"
                             Text(lifeState.nextPodLifecycleActionDescription)
                                 .foregroundColor(lifeState.nextPodLifecycleActionColor)
                         }
@@ -428,6 +414,7 @@ struct OmniSettingsView: View  {
                                 Image(systemName: "exclamationmark.circle.fill")
                                     .font(.system(size: 22))
                                     .foregroundColor(guidanceColors.warning)
+                                    .accessibilityHidden(true)
                             }
                             Button(action: {
                                 self.cancelManualBasal()
@@ -656,7 +643,7 @@ struct OmniSettingsView: View  {
                 NavigationLink(destination: PodDiagnosticsView(
                     title: localizedPodDiagnosticsStr,
                     diagnosticCommands: viewModel.diagnosticCommands,
-                    podOk: viewModel.podOk,
+                    hasPairedNonFaultedPod: viewModel.hasPairedNonFaultedPod,
                     noPod: viewModel.noPod))
                 {
                     Text(localizedPodDiagnosticsStr)
@@ -838,7 +825,7 @@ struct OmniSettingsView: View  {
 
     func cancelManualBasal() {
         cancelingTempBasal = true
-        viewModel.runTemporaryBasalProgram(unitsPerHour: 0, for: 0) { error in
+        viewModel.runTemporaryBasalProgram(doseId: nil, unitsPerHour: 0, for: 0) { error in
             cancelingTempBasal = false
             if let error = error {
                 self.viewModel.activeAlert = .cancelManualBasalError(error)

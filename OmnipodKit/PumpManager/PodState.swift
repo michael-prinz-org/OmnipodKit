@@ -129,6 +129,11 @@ public struct PodState: RawRepresentable, Equatable, CustomDebugStringConvertibl
     var bleIdentifier: String? = nil
     var signingKey: Data? = nil // O5 only
 
+    /// What the pod's certificate said about it when it paired. Pairing asks the
+    /// user before going ahead with anything but a genuine pod; after that it
+    /// never blocks a command. Nil for non-O5 pods and pods paired before the check.
+    var podAuthenticity: O5PodAuthenticity? = nil
+
     // Eros specific variables
     var erosMessageTransportState: ErosMessageTransportState
     var nonceState: NonceState? = nil
@@ -150,6 +155,7 @@ public struct PodState: RawRepresentable, Equatable, CustomDebugStringConvertibl
         ltk: Data? = nil,
         bleIdentifier: String? = nil,
         signingKey: Data? = nil, // O5 only
+        podAuthenticity: O5PodAuthenticity? = nil,
 
         // Eros specific variables
         erosMessageTransportState: ErosMessageTransportState? = nil,
@@ -191,6 +197,7 @@ public struct PodState: RawRepresentable, Equatable, CustomDebugStringConvertibl
             self.ltk = ltk
             self.bleIdentifier = bleIdentifier
             self.signingKey = signingKey // O5 only
+            self.podAuthenticity = podAuthenticity
             if let bleMessageTransportState = bleMessageTransportState {
                 self.bleMessageTransportState = bleMessageTransportState
             } else {
@@ -394,7 +401,7 @@ public struct PodState: RawRepresentable, Equatable, CustomDebugStringConvertibl
         if deliveryStatus.bolusing && unfinalizedBolus == nil { // active bolus that we aren't tracking
             if podProgressStatus.readyForDelivery {
                 // Create an unfinalizedBolus with the remaining bolus amount to capture what we can.
-                unfinalizedBolus = UnfinalizedDose(bolusAmount: bolusNotDelivered, startTime: date, scheduledCertainty: .certain, insulinType: insulinType, automatic: false)
+                unfinalizedBolus = UnfinalizedDose(doseId: nil, bolusAmount: bolusNotDelivered, startTime: date, scheduledCertainty: .certain, insulinType: insulinType, automatic: false)
             }
         }
         if deliveryStatus.tempBasalRunning && unfinalizedTempBasal == nil { // active temp basal that we aren't tracking
@@ -409,7 +416,7 @@ public struct PodState: RawRepresentable, Equatable, CustomDebugStringConvertibl
         if var bolus = unfinalizedBolus, !deliveryStatus.bolusing {
             // Due to clock drift or comms delays, boluses can finish earlier than we expect
             if !bolus.isFinished() {
-                bolus.finishTime = date
+                bolus.finish(at: date)
             }
             finalizedDoses.append(bolus)
             unfinalizedBolus = nil
@@ -417,7 +424,7 @@ public struct PodState: RawRepresentable, Equatable, CustomDebugStringConvertibl
 
         if var tempBasal = unfinalizedTempBasal, !deliveryStatus.tempBasalRunning {
             if !tempBasal.isFinished() {
-                tempBasal.finishTime = date
+                tempBasal.finish(at: date)
             }
             finalizedDoses.append(tempBasal)
             unfinalizedTempBasal = nil
@@ -676,14 +683,21 @@ public struct PodState: RawRepresentable, Equatable, CustomDebugStringConvertibl
             }
 
             // BLE pod type specific values
-            if let ltkString = rawValue["ltk"] as? String,
-                let bleIdentifier = rawValue["bleIdentifier"] as? String
-            {
+            if let ltkString = rawValue["ltk"] as? String {
                 self.ltk = Data(hexadecimalString: ltkString)
+            }
+            if let bleIdentifier = rawValue["bleIdentifier"] as? String {
                 self.bleIdentifier = bleIdentifier
+            }
+            if self.ltk == nil, rawValue["ltk"] != nil {
+                log.error("PodState decode: ltk present in rawValue but did not decode — every pod command will fail")
             }
 
             if podType.isO5 {
+                if let raw = rawValue["podAuthenticity"] as? String,
+                   let authenticity = O5PodAuthenticity(rawValue: raw) {
+                    self.podAuthenticity = authenticity
+                }
                 if let signingKeyString = rawValue["signingKey"] as? String {
                     // This is the normal path for new O5 pods which should
                     // have the 32-byte signingKey initialized during pairing.
@@ -760,6 +774,9 @@ public struct PodState: RawRepresentable, Equatable, CustomDebugStringConvertibl
             if let signingKey = signingKey {
                 rawValue["signingKey"] = signingKey.hexadecimalString
             }
+            if let podAuthenticity {
+                rawValue["podAuthenticity"] = podAuthenticity.rawValue
+            }
         }
 
         return rawValue
@@ -784,6 +801,7 @@ public struct PodState: RawRepresentable, Equatable, CustomDebugStringConvertibl
             "* lotNo: \(lotNo)",
             "* lotSeq: \(lotSeq)",
             "* podTypeValue: \(podType.rawValue)",
+            "* podAuthenticity: \(podAuthenticity?.rawValue ?? "nil")",
             "* suspendState: \(suspendState)",
             "* unacknowledgedCommand: \(optionalString(unacknowledgedCommand))",
             "* unfinalizedBolus: \(optionalString(unfinalizedBolus))",

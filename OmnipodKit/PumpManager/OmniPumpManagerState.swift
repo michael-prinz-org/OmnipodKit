@@ -20,7 +20,7 @@ public struct OmniPumpManagerState: RawRepresentable, Equatable {
     var isOnboarded: Bool = false
 
     // XXX still needs be declared public with the current Trio implementation
-    private(set) public var podState: PodState?
+    public private(set) var podState: PodState?
 
     // State should only be modifiable by PodComms
     mutating func updatePodStateFromPodComms(_ podState: PodState?) {
@@ -73,11 +73,11 @@ public struct OmniPumpManagerState: RawRepresentable, Equatable {
 
 
     // From last status response
-    var reservoirLevel: ReservoirLevel? {
+    var reservoirLevel: PodReservoirLevel? {
         guard let level = podState?.lastInsulinMeasurements?.reservoirLevel else {
             return nil
         }
-        return ReservoirLevel(rawValue: level)
+        return PodReservoirLevel(rawValue: level)
     }
 
     var podType: PodType

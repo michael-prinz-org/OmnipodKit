@@ -28,8 +28,8 @@ enum OmniUIScreen {
     case o5KeySetup // O5 only step
     case rileyLinkSetup // Eros only step
     case pairAndPrime
-    case insertCannula
     case confirmAttachment
+    case insertCannula
     case checkInsertedCannula
     case setupComplete
     case pendingCommandRecovery
@@ -235,6 +235,10 @@ class OmniUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
                     // or to confirm/select O5 pod type and then go through the O5 Setup process again.
                     self?.pumpManager.podType = unknownOmnipodType  // forces user to manually select the pod type
                     self?.navigateTo(.selectPodType)
+                } else if self?.pumpManager.podType.isEros == true {
+                    // After an Eros deactivate go directly to .pairAndPrime to prevent
+                    // an unneeded redirect by resolveRoutingStep() to .rileyLinkSetup.
+                    self?.navigateTo(.pairAndPrime)
                 } else {
                     self?.stepFinished()
                 }
@@ -500,12 +504,14 @@ class OmniUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
         if pumpManager.state.podState?.needsCommsRecovery == true {
             return .pendingCommandRecovery
         } else if pumpManager.podCommState == .activating {
-            if pumpManager.state.podState?.readyForCannulaInsertion == true && pumpManager.podAttachmentConfirmed {
+            if pumpManager.podAttachmentConfirmed {
                 return .insertCannula
-            } else {
-                assert(pumpManager.podType != unknownOmnipodType)
-                return .pairAndPrime // need to finish the priming
             }
+            if pumpManager.state.podState?.readyForCannulaInsertion == true {
+                return .confirmAttachment
+            }
+            // already paired, but need to finish the priming
+            return .pairAndPrime
         } else if !pumpManager.isOnboarded {
             if !pumpManager.initialConfigurationCompleted {
                 return .firstRunScreen
@@ -543,13 +549,13 @@ class OmniUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
         }
     }
 
-    var customTraitCollection: UITraitCollection {
+    private func applyCustomTraits(to viewController: UIViewController) {
         // Select height reduced layouts on iPhone SE and iPod Touch,
         // and select regular width layouts on larger screens, for list rendering styles
         if UIScreen.main.bounds.height <= 640 {
-            return UITraitCollection(traitsFrom: [super.traitCollection, UITraitCollection(verticalSizeClass: .compact)])
+            viewController.traitOverrides.verticalSizeClass = .compact
         } else {
-            return UITraitCollection(traitsFrom: [super.traitCollection, UITraitCollection(horizontalSizeClass: .regular)])
+            viewController.traitOverrides.horizontalSizeClass = .regular
         }
     }
 
@@ -566,7 +572,7 @@ class OmniUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
 
     func navigationController(_ navigationController: UINavigationController, willShow viewController: UIViewController, animated: Bool) {
                 
-        setOverrideTraitCollection(customTraitCollection, forChild: viewController)
+        applyCustomTraits(to: viewController)
         
         if viewControllers.count < screenStack.count {
             // Navigation back

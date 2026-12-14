@@ -13,7 +13,7 @@ import LoopKitUI
 
 
 enum PodLifeState {
-    case podActivating
+    case podActivating(screen: OmniUIScreen)
     // Time remaining
     case timeRemaining(timeUntilExpiration: TimeInterval, timeUntilExpirationReminder: TimeInterval)
     // Time since expiry
@@ -34,6 +34,30 @@ enum PodLifeState {
         }
     }
     
+    // Components of the time until expiration shown on the pod life row.
+    // A day or more remaining shows days and hours, less than a day shows
+    // hours and minutes, and less than an hour shows only minutes.
+    var daysRemaining: Int? {
+        if case .timeRemaining(let remaining, _) = self, remaining >= .days(1) {
+            return Int(remaining.days)
+        }
+        return nil
+    }
+
+    var hoursRemaining: Int? {
+        if case .timeRemaining(let remaining, _) = self, remaining >= .hours(1) {
+            return Int(remaining.hours.truncatingRemainder(dividingBy: 24))
+        }
+        return nil
+    }
+
+    var minutesRemaining: Int? {
+        if case .timeRemaining(let remaining, _) = self, remaining < .days(1) {
+            return Int(remaining.minutes.truncatingRemainder(dividingBy: 60))
+        }
+        return nil
+    }
+
     func progressColor(guidanceColors: GuidanceColors) -> Color {
         switch self {
         case .expired:
@@ -72,8 +96,10 @@ enum PodLifeState {
 
     var nextPodLifecycleAction: OmniUIScreen {
         switch self {
-        case .podActivating, .noPod:
+        case .noPod:
             return .pairAndPrime
+        case .podActivating(let screen):
+            return screen // .pairAndPrime, .confirmAttachment or .insertCannula
         default:
             return .deactivate
         }
@@ -81,8 +107,10 @@ enum PodLifeState {
     
     var nextPodLifecycleActionDescription: String {
         switch self {
-        case .podActivating, .noPod:
+        case .noPod:
             return LocalizedString("Pair Pod", comment: "Settings page link description when next lifecycle action is to pair new pod")
+        case .podActivating:
+            return LocalizedString("Finish Setup", comment: "Settings page link description when next lifecycle action is to finish setup")
         case .podDeactivating:
             return LocalizedString("Finish deactivation", comment: "Settings page link description when next lifecycle action is to finish deactivation")
         default:

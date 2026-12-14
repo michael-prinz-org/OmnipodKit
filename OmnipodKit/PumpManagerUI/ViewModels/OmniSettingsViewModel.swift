@@ -10,7 +10,6 @@
 import SwiftUI
 import LoopKit
 import LoopKitUI
-import HealthKit
 import Combine
 
 
@@ -141,7 +140,7 @@ class OmniSettingsViewModel: ObservableObject {
         }
     }
 
-    @Published var reservoirLevel: ReservoirLevel?
+    @Published var reservoirLevel: PodReservoirLevel?
 
     @Published var reservoirLevelHighlightState: ReservoirLevelHighlightState?
 
@@ -217,7 +216,7 @@ class OmniSettingsViewModel: ObservableObject {
         switch basalDeliveryState {
         case .active(_), .initiatingTempBasal:
             return true
-        case .tempBasal(_), .cancelingTempBasal, .suspending, .suspended(_), .resuming, .none:
+        default:
             return false
         }
     }
@@ -262,8 +261,6 @@ class OmniSettingsViewModel: ObservableObject {
         }
         return nil
     }
-
-    let reservoirVolumeFormatter = QuantityFormatter(for: .internationalUnit())
 
     var didFinish: (() -> Void)?
 
@@ -343,10 +340,9 @@ class OmniSettingsViewModel: ObservableObject {
 
     // Stop using the OmnipodKit pumpManager altogether
     func stopUsingPumpTypeTapped() {
-        pumpManager.stopUsing {
-            DispatchQueue.main.async {
-                self.didFinish?()
-            }
+        Task { @MainActor in
+            await pumpManager.delete()
+            self.didFinish?()
         }
     }
 
@@ -370,8 +366,8 @@ class OmniSettingsViewModel: ObservableObject {
         }
     }
 
-    func runTemporaryBasalProgram(unitsPerHour: Double, for duration: TimeInterval, completion: @escaping (PumpManagerError?) -> Void) {
-        pumpManager.enactTempBasal(unitsPerHour: unitsPerHour, for: duration, automatic: false, completion: completion)
+    func runTemporaryBasalProgram(doseId: UUID?, unitsPerHour: Double, for duration: TimeInterval, completion: @escaping (PumpManagerError?) -> Void) {
+        pumpManager.runTemporaryBasalProgram(doseId: doseId, unitsPerHour: unitsPerHour, for: duration, automatic: false, completion: completion)
     }
 
     func saveScheduledExpirationReminder(_ selectedDate: Date?, _ completion: @escaping (Error?) -> Void) {
@@ -467,6 +463,10 @@ class OmniSettingsViewModel: ObservableObject {
         return podCommState == .noPod
     }
 
+    var hasPairedNonFaultedPod: Bool {
+        return pumpManager.hasPairedNonFaultedPod
+    }
+
     var diagnosticCommands: DiagnosticCommands {
         return pumpManager
     }
@@ -500,18 +500,8 @@ class OmniSettingsViewModel: ObservableObject {
         }
     }
 
-    func reservoirText(for level: ReservoirLevel) -> String {
-        switch level {
-        case .aboveThreshold:
-            let quantity = HKQuantity(unit: .internationalUnit(), doubleValue: Pod.maximumReservoirReading)
-            let thresholdString = reservoirVolumeFormatter.string(from: quantity, includeUnit: false) ?? ""
-            let unitString = reservoirVolumeFormatter.localizedUnitStringWithPlurality(forValue: Pod.maximumReservoirReading, avoidLineBreaking: true)
-            return String(format: LocalizedString("%1$@+ %2$@", comment: "Format string for reservoir level above max measurable threshold. (1: measurable reservoir threshold) (2: units)"),
-                          thresholdString, unitString)
-        case .valid(let value):
-            let quantity = HKQuantity(unit: .internationalUnit(), doubleValue: value)
-            return reservoirVolumeFormatter.string(from: quantity) ?? ""
-        }
+    func reservoirText(for level: PodReservoirLevel) -> String {
+        level.pumpReservoirLevel.formatted()
     }
 
     var suspendResumeActionText: String {
@@ -646,7 +636,14 @@ extension OmniPumpManager {
         case .noPod:
             return .noPod
         case .activating:
-            return .podActivating
+            if podAttachmentConfirmed {
+                return .podActivating(screen: .insertCannula)
+            } else if state.podState?.readyForCannulaInsertion == true {
+                return .podActivating(screen: .confirmAttachment)
+            } else {
+                // already paired, but need to finish the priming
+                return .podActivating(screen: .pairAndPrime)
+            }
         case .deactivating:
             return .podDeactivating
         case .active:
@@ -691,7 +688,7 @@ extension OmniPumpManager {
             lotNumber: podState.lotNo,
             sequenceNumber: podState.lotSeq,
             firmwareVersion: podState.firmwareVersion,
-            bleFirmwareVersion: podState.iFirmwareVersion,
+            iFirmwareVersion: podState.iFirmwareVersion,
             deviceName: deviceName,
             totalDelivery: podState.lastInsulinMeasurements?.delivered,
             lastStatus: podState.lastInsulinMeasurements?.validTime,
@@ -699,6 +696,8 @@ extension OmniPumpManager {
             activatedAt: podState.activatedAt,
             deliveryStoppedAt: podState.deliveryStoppedAt,
             podTime: podState.podTime,
+            isSimulated: podState.podAuthenticity == .simulated,
+            isUnverified: podState.podAuthenticity == .unverified,
         )
     }
 

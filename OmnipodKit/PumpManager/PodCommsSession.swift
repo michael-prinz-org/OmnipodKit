@@ -43,6 +43,7 @@ enum PodCommsError: Error {
     case tooManyPodsFound // BLE pods only
     case setupNotComplete
     case noCertificateFound // O5 only
+    case podCertificateNotGenuine // O5 only
 }
 
 extension PodCommsError: LocalizedError {
@@ -65,7 +66,9 @@ extension PodCommsError: LocalizedError {
         case .unknownResponseType:
             return nil
         case .invalidAddress(address: let address, expectedAddress: let expectedAddress):
-            return String(format: LocalizedString("Invalid address 0x%x. Expected 0x%x", comment: "Error message for when unexpected address is received (1: received address) (2: expected address)"), address, expectedAddress)
+            return String(format: LocalizedString("Invalid address %1$@, expected %2$@",
+                comment: "Error message for when unexpected address is received (1: received address) (2: expected address)"),
+                String(format: "0x%08x", address), String(format: "0x%08x", expectedAddress))
         case .noRileyLinkAvailable:
             return LocalizedString("No RileyLink available", comment: "Error message shown when no response from pod was received")
         case .podNotConnected:
@@ -82,9 +85,6 @@ extension PodCommsError: LocalizedError {
             let faultDescription = String(describing: fault.faultEventCode)
             return String(format: LocalizedString("Pod Fault: %1$@", comment: "Format string for pod fault code"), faultDescription)
         case .commsError(let error):
-            if isVerboseBluetoothCommsError(error) {
-                return LocalizedString("Possible Bluetooth issue", comment: "Error description for possible bluetooth issue")
-            }
             return error.localizedDescription
         case .unacknowledgedMessage(_, let error):
             return error.localizedDescription
@@ -115,6 +115,8 @@ extension PodCommsError: LocalizedError {
             return LocalizedString("Pod setup is not complete", comment: "Error description when pod setup is not complete")
         case .noCertificateFound:
             return LocalizedString("No certificate found", comment: "Error message when no certificate found")
+        case .podCertificateNotGenuine:
+            return LocalizedString("Pod certificate is not from Insulet", comment: "Error message when the pod's certificate was not issued by Insulet")
         }
     }
 
@@ -158,13 +160,8 @@ extension PodCommsError: LocalizedError {
             return LocalizedString("Resume delivery", comment: "Recovery suggestion when pod is suspended")
         case .podFault:
             return nil
-        case .commsError(let error):
-            if isVerboseBluetoothCommsError(error) {
-                return LocalizedString("Try adjusting pod position or toggle Bluetooth off and then on in iPhone Settings", comment: "Recovery suggestion for possible bluetooth issue")
-            }
-            return nil
-        case .unacknowledgedMessage:
-            return nil
+        case .commsError(let error), .unacknowledgedMessage(_, let error):
+            return (error as? LocalizedError)?.recoverySuggestion
         case .unacknowledgedCommandPending:
             return nil
         case .rejectedMessage:
@@ -189,6 +186,8 @@ extension PodCommsError: LocalizedError {
             return nil
         case .noCertificateFound:
             return LocalizedString("Retrieve an Omnipod 5 Pod Certificate to continue.", comment: "Recovery suggestion with missing certificate")
+        case .podCertificateNotGenuine:
+            return nil
         }
     }
 
@@ -199,29 +198,6 @@ extension PodCommsError: LocalizedError {
         default:
             return false
         }
-    }
-
-    // BLE pods only
-    func isVerboseBluetoothCommsError(_ error: Error) -> Bool {
-        if let peripheralManagerError = error as? PeripheralManagerError {
-            switch peripheralManagerError {
-            case .cbPeripheralError:
-                print("### Verbose Bluetooth comms error: \(peripheralManagerError.localizedDescription)")
-                return true
-            default:
-                break
-            }
-        }
-        if let podProtocolError = error as? PodProtocolError {
-            switch podProtocolError {
-            case .invalidLTKKey, .pairingException, .messageIOException, .couldNotParseMessageException:
-                print("### Verbose Bluetooth comms error: \(podProtocolError.localizedDescription)")
-                return true
-            default:
-                break
-            }
-        }
-        return false
     }
 }
 
@@ -265,12 +241,18 @@ class PodCommsSession: MessageTransportDelegate {
     /// Sets the podState's deliveryStoppedAt if not already set or it is
     /// later than the computed actual stopped time using the podTime.
     private func setDeliveryStoppedAt(podTime: TimeInterval?) {
-        let computedStoppedAt: Date
+        var computedStoppedAt: Date
         if let podTime = podTime, let expiresAt = podState.expiresAt {
             /// Use expiresAt which slides with pod clock skew to compute an adjusted activatedAt
             /// which can be then be used to compute the actual stopped at time based on pod time.
             let adjustedActivatedAt = expiresAt - Pod.nominalPodLife
             computedStoppedAt = adjustedActivatedAt + podTime
+            /// The pod was still delivering when it last answered, so delivery can't have stopped before that.
+            /// A stop time before a temp basal or resume the pod then accepted would date the suspend ahead
+            /// of that dose, and the later dose would read as delivery having started again.
+            if let lastAnswer = podState.podTimeUpdated, lastAnswer > computedStoppedAt {
+                computedStoppedAt = min(lastAnswer, currentDate)
+            }
         } else {
             computedStoppedAt = currentDate
         }
@@ -430,7 +412,6 @@ class PodCommsSession: MessageTransportDelegate {
                 if let podCommsError = error as? PodCommsError,
                     case .podNotConnected = podCommsError, case .noCertificateFound = podCommsError
                 {
-                    log.debug("@@@ Restoring lastDeliveryStatusReceived for pre-check error")
                     podState.lastDeliveryStatusReceived = savedLastDeliveryStatusReceived
                 }
                 throw error
@@ -509,8 +490,13 @@ class PodCommsSession: MessageTransportDelegate {
             // Not the first time through, check to see if prime bolus was successfully started
             let status = try getStatus()
             if status.podProgressStatus == .priming || status.podProgressStatus == .primingCompleted {
+                // The prime successfully started, update setupProgress and return remaining wait time
                 podState.setupProgress = .priming
                 return podState.primeFinishTime?.timeIntervalSinceNow ?? primeDuration
+            }
+            guard status.podProgressStatus == .pairingCompleted else {
+                log.error("Trying to prime with unexpected pod progress %{public}@", String(describing: status.podProgressStatus))
+                return 0
             }
         }
 
@@ -636,8 +622,9 @@ class PodCommsSession: MessageTransportDelegate {
 
     private func markSetupProgressCompleted(statusResponse: StatusResponse) {
         if (podState.setupProgress != .completed) {
-            podState.setupProgress = .completed
+            // Set before completing setup, so the Pod Change it triggers has the measured prime
             podState.setupUnitsDelivered = statusResponse.insulinDelivered // stash the current insulin delivered value as the baseline
+            podState.setupProgress = .completed
             log.info("Total setup units delivered: %@", String(describing: statusResponse.insulinDelivered))
         }
     }
@@ -716,7 +703,7 @@ class PodCommsSession: MessageTransportDelegate {
         case unacknowledged(error: PodCommsError)
     }
 
-    func bolus(units: Double, automatic: Bool = false, acknowledgementBeep: Bool = false, completionBeep: Bool = false, programReminderInterval: TimeInterval = 0, extendedUnits: Double = 0.0, extendedDuration: TimeInterval = 0) -> DeliveryCommandResult {
+    func bolus(doseId: UUID?, units: Double, automatic: Bool = false, acknowledgementBeep: Bool = false, completionBeep: Bool = false, programReminderInterval: TimeInterval = 0, extendedUnits: Double = 0.0, extendedDuration: TimeInterval = 0) -> DeliveryCommandResult {
 
         if podState.unacknowledgedCommand != nil {
             do {
@@ -763,7 +750,7 @@ class PodCommsSession: MessageTransportDelegate {
             podState.unacknowledgedCommand = PendingCommand.program(.bolus(volume: units, automatic: automatic), transport.messageNumber, currentDate)
             let statusResponse: StatusResponse = try send([bolusScheduleCommand, bolusExtraCommand])
             podState.unacknowledgedCommand = nil
-            podState.unfinalizedBolus = UnfinalizedDose(bolusAmount: units, startTime: currentDate, scheduledCertainty: .certain, insulinType: podState.insulinType, automatic: automatic)
+            podState.unfinalizedBolus = UnfinalizedDose(doseId: doseId, bolusAmount: units, startTime: currentDate, scheduledCertainty: .certain, insulinType: podState.insulinType, automatic: automatic)
             podState.updateFromStatusResponse(statusResponse, at: currentDate)
             return DeliveryCommandResult.success(statusResponse: statusResponse)
         } catch PodCommsError.unacknowledgedMessage(let seq, let error) {
@@ -776,7 +763,7 @@ class PodCommsSession: MessageTransportDelegate {
         }
     }
 
-    func setTempBasal(rate: Double, duration: TimeInterval, isHighTemp: Bool, automatic: Bool, acknowledgementBeep: Bool = false, completionBeep: Bool = false, programReminderInterval: TimeInterval = 0) -> DeliveryCommandResult {
+    func setTempBasal(doseId: UUID?, rate: Double, duration: TimeInterval, isHighTemp: Bool, automatic: Bool, acknowledgementBeep: Bool = false, completionBeep: Bool = false, programReminderInterval: TimeInterval = 0) -> DeliveryCommandResult {
 
         if podState.unacknowledgedCommand != nil {
             do {
@@ -795,7 +782,7 @@ class PodCommsSession: MessageTransportDelegate {
             podState.unacknowledgedCommand = PendingCommand.program(.tempBasal(unitsPerHour: rate, duration: duration, isHighTemp: isHighTemp, automatic: automatic), transport.messageNumber, startTime)
             let status: StatusResponse = try send([tempBasalCommand, tempBasalExtraCommand])
             podState.unacknowledgedCommand = nil
-            podState.unfinalizedTempBasal = UnfinalizedDose(tempBasalRate: rate, startTime: startTime, duration: duration, isHighTemp: isHighTemp, automatic: automatic, scheduledCertainty: .certain, insulinType: podState.insulinType)
+            podState.unfinalizedTempBasal = UnfinalizedDose(doseId: doseId, tempBasalRate: rate, startTime: startTime, duration: duration, isHighTemp: isHighTemp, automatic: automatic, scheduledCertainty: .certain, insulinType: podState.insulinType)
             podState.updateFromStatusResponse(status, at: currentDate)
             return DeliveryCommandResult.success(statusResponse: status)
         } catch PodCommsError.unacknowledgedMessage(let seq, let error) {
@@ -1083,6 +1070,7 @@ class PodCommsSession: MessageTransportDelegate {
                     podState.unfinalizedTempBasal = dose
                 case .resume:
                     podState.suspendState = .resumed(commandDate)
+                    podState.unfinalizedResume = dose
                 default:
                     break
                 }
@@ -1126,6 +1114,7 @@ class PodCommsSession: MessageTransportDelegate {
                 case .resume:
                     if !deliveryStatus.suspended {
                         podState.suspendState = .resumed(commandDate)
+                        podState.unfinalizedResume = dose
                         podStatusMatched = true
                     }
                 default:
@@ -1159,15 +1148,15 @@ class PodCommsSession: MessageTransportDelegate {
 
     func recoverUnacknowledgedCommand(using status: StatusResponse) {
         if let pendingCommand = podState.unacknowledgedCommand {
-            self.log.default("Recovering from unacknowledged command %{public}@, status = %{public}@", String(describing: pendingCommand), String(describing: status))
+            log.default("Recovering from unacknowledged command %{public}@, status = %{public}@", String(describing: pendingCommand), String(describing: status))
 
             if status.lastProgrammingMessageSeqNum == pendingCommand.sequence {
-                self.log.default("Unacknowledged command was received by pump")
+                log.default("Unacknowledged command was received by pump")
                 unacknowledgedCommandWasReceived(pendingCommand: pendingCommand, podStatus: status)
             } else if checkCommandAgainstStatus(pendingCommand: pendingCommand, podStatus: status) {
-                self.log.default("Accepted unacknowledged command was received based on pod delivery status of ${public}@", String(describing: status.deliveryStatus))
+                log.default("Accepted unacknowledged command was received based on pod delivery status of %{public}@", String(describing: status.deliveryStatus))
             } else {
-                self.log.default("Unacknowledged command was not received by pump")
+                log.default("Unacknowledged command was not received by pump")
             }
             podState.unacknowledgedCommand = nil
         }
