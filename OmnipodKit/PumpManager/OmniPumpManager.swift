@@ -990,11 +990,11 @@ extension OmniPumpManager {
         (podComms as? BlePodComms)?.suppressesBackgroundPodWork == true
     }
 
-    var podWakeUpCount: Int {
+    public var podWakeUpCount: Int {
         state.podWakeUpCount
     }
 
-    var lastPodWakeUpDate: Date? {
+    public var lastPodWakeUpDate: Date? {
         state.lastPodWakeUpDate
     }
 
@@ -2465,6 +2465,8 @@ extension OmniPumpManager {
 
 
 // MARK: - PumpManager
+
+extension OmniPumpManager: PodWakeUpReporting {}
 
 extension OmniPumpManager: PumpManager {
 
